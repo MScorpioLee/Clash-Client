@@ -37,7 +37,11 @@ enum ClashSystemRoute: Equatable, Sendable {
         case .open(let destination): pair = ("open", destination.rawValue)
         }
         var components = URLComponents()
+        #if os(iOS)
+        components.scheme = "clashloop"
+        #else
         components.scheme = "clash"
+        #endif
         components.host = pair.host
         components.path = "/\(pair.value)"
          
@@ -50,7 +54,7 @@ enum ClashSystemRoute: Equatable, Sendable {
                
                
                
-              ["clash", "clash"].contains(components.scheme?.lowercased() ?? ""),
+              ["clashloop", "clash"].contains(components.scheme?.lowercased() ?? ""),
               components.user == nil,
               components.password == nil,
               components.port == nil,

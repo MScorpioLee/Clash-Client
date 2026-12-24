@@ -114,7 +114,7 @@ enum FlClashInstallLink {
      
      
      
-    private static let schemes: Set<String> = ["clash", "clashmeta", "flclash", "clash"]
+    private static let schemes: Set<String> = ["clash", "clashmeta", "flclash", "clashloop"]
 
      
      

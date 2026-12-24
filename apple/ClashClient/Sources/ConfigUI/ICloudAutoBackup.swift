@@ -132,7 +132,10 @@ final class ICloudAutoBackup: ObservableObject {
      
      
     static var processHasICloudEntitlement: Bool {
-        #if os(macOS)
+        #if os(iOS)
+        // The standalone iPhone build has no iCloud container.
+        return false
+        #elseif os(macOS)
         guard let task = SecTaskCreateFromSelf(nil) else { return false }
         func strings(_ key: String) -> [String] {
             let value = SecTaskCopyValueForEntitlement(task, key as CFString, nil)

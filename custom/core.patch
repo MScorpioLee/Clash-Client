@@ -1,0 +1,1777 @@
+diff --git a/adapter/clash_library_nodes.go b/adapter/clash_library_nodes.go
+index d8455d6a22dd8eab969a55c5fef5cadf8cd7fc52..7b395fe1c62ab360762ed60f356bb20df5c5257e 100644
+--- a/adapter/clash_library_nodes.go
++++ b/adapter/clash_library_nodes.go
+@@ -16,7 +16,6 @@ import (
+ 	C "github.com/ProjectClash/Clash/constant"
+ )
+ 
+-
+ type LibraryNodes struct {
+ 	store   *outbound.NodeStore
+ 	library *outbound.NodeLibrary
+@@ -627,3 +626,12 @@ func PinnedProxy(proxy C.Proxy) C.Proxy {
+ 	release()
+ 	return live
+ }
++
++// HoldHomeNode keeps the same library entry as normal proxy dials while the
++// selected VPN runs, without building a second client from its credentials.
++func HoldHomeNode(p C.Proxy) (C.Proxy, func()) {
++	if node, ok := p.(*libraryNode); ok {
++		return node.nodes.acquire(node.index())
++	}
++	return p, func() {}
++}
+diff --git a/adapter/outbound/clash_home_access.go b/adapter/outbound/clash_home_access.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..9669a4f7e7e209d0d1d73dddd3cb27c69976a751
+--- /dev/null
++++ b/adapter/outbound/clash_home_access.go
+@@ -0,0 +1,291 @@
++package outbound
++
++import (
++	"context"
++	"encoding/binary"
++	"encoding/json"
++	"errors"
++	"io"
++	"net/netip"
++	"strings"
++	"sync"
++	"time"
++
++	ovpn "github.com/ProjectClash/Clash/transport/openvpn"
++)
++
++const (
++	homeTCP      = 6
++	homeUDP      = 17
++	maxHomeFlows = 512
++)
++
++// HomeAccess is built only from a local grant, never from a proxy subscription.
++type HomeAccess struct {
++	Node      string
++	server    string
++	port      uint16
++	sources   []netip.Prefix
++	discovery bool
++	ports     map[uint32]bool
++}
++
++func ParseHomeAccess(spec string) (*HomeAccess, error) {
++	if spec == "" {
++		return nil, nil
++	}
++	var cfg struct {
++		Node      string
++		Server    string
++		Port      uint16
++		Sources   []netip.Prefix
++		TCP, UDP  []uint16
++		Discovery bool
++	}
++	d := json.NewDecoder(strings.NewReader(spec))
++	d.DisallowUnknownFields()
++	if len(spec) > 8192 || d.Decode(&cfg) != nil || d.Decode(new(any)) != io.EOF || strings.TrimSpace(cfg.Node) == "" || strings.TrimSpace(cfg.Server) == "" || cfg.Port == 0 {
++		return nil, errors.New("家庭访问需要指定一个 OpenVPN 节点、服务器和端口")
++	}
++	if len(cfg.Sources) == 0 || len(cfg.Sources) > 16 {
++		return nil, errors.New("请指定 1 至 16 个家庭 IPv4 网段")
++	}
++	for _, p := range cfg.Sources {
++		if !p.Addr().Is4() || p != p.Masked() || !p.Addr().IsPrivate() || !homeLast(p).IsPrivate() {
++			return nil, errors.New("家庭来源必须是规范的私有 IPv4 网段或单个地址加 /32")
++		}
++	}
++	if (!cfg.Discovery && len(cfg.TCP)+len(cfg.UDP) == 0) || len(cfg.TCP) > 64 || len(cfg.UDP) > 64 {
++		return nil, errors.New("请指定应用端口，每种协议最多 64 个")
++	}
++	a := &HomeAccess{Node: cfg.Node, server: cfg.Server, port: cfg.Port, sources: cfg.Sources, discovery: cfg.Discovery, ports: make(map[uint32]bool)}
++	for proto, ports := range map[uint32][]uint16{homeTCP: cfg.TCP, homeUDP: cfg.UDP} {
++		for _, port := range ports {
++			switch port {
++			case 1900, 4500, 5000, 5353, 7000, 7100, 62078:
++				return nil, errors.New("请避开系统服务端口")
++			}
++			if port < 1024 {
++				return nil, errors.New("应用端口不得小于 1024")
++			}
++			a.ports[proto<<16|uint32(port)] = true
++		}
++	}
++	return a, nil
++}
++
++func homeLast(p netip.Prefix) netip.Addr {
++	bytes := p.Addr().As4()
++	binary.BigEndian.PutUint32(bytes[:], binary.BigEndian.Uint32(bytes[:])|(^uint32(0)>>p.Bits()))
++	return netip.AddrFrom4(bytes)
++}
++
++func (a *HomeAccess) allows(ip netip.Addr) bool {
++	for _, p := range a.sources {
++		if p.Contains(ip) && (p.Bits() >= 31 || (p.Addr() != ip && homeLast(p) != ip)) {
++			return true
++		}
++	}
++	return false
++}
++
++type homeFlow struct {
++	remote    netip.Addr
++	peer, app uint16
++	proto     byte
++}
++
++// A link belongs to one successful OpenVPN handshake and one TUN generation.
++// No sockets are opened on behalf of apps. Only a reply for an admitted
++// inbound tuple can leave the system stack through this path.
++type HomeLink struct {
++	ctx             context.Context
++	client          *ovpn.Client
++	node            *OpenVPN
++	policy          *HomeAccess
++	local, assigned netip.Addr
++	loopback        []netip.Addr
++	mtu             int
++	inject          func([]byte) error
++	replies         chan []byte
++
++	mu    sync.Mutex
++	flows map[homeFlow]time.Time
++}
++
++func (l *HomeLink) Address() string { return l.assigned.String() }
++
++func (l *HomeLink) track(f homeFlow, flags byte, incoming bool, now time.Time) bool {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	expiry, found := l.flows[f]
++	if !found || !now.Before(expiry) {
++		if !incoming || (f.proto == homeTCP && flags&0x17 != 0x02) {
++			return false
++		}
++		if len(l.flows) >= maxHomeFlows {
++			for k, until := range l.flows {
++				if !now.Before(until) {
++					delete(l.flows, k)
++				}
++			}
++			if len(l.flows) >= maxHomeFlows {
++				return false
++			}
++		}
++	}
++	lifetime := 10 * time.Minute
++	if f.proto == homeUDP {
++		lifetime = 90 * time.Second
++	} else if flags&4 != 0 {
++		delete(l.flows, f)
++		return true
++	} else if flags&3 != 0 {
++		lifetime = time.Minute
++	}
++	l.flows[f] = now.Add(lifetime)
++	return true
++}
++
++// IPv4 without options or fragmentation. Reject malformed transport lengths
++// before inspecting a port. A packet not selected here stays in the existing
++// Clash path and is never written to the system TUN by this feature.
++func (l *HomeLink) match(b []byte, incoming bool) bool {
++	if len(b) < 28 || len(b) > l.mtu || b[0] != 0x45 || int(binary.BigEndian.Uint16(b[2:])) != len(b) || binary.BigEndian.Uint16(b[6:])&0xbfff != 0 || b[8] == 0 || l.ctx.Err() != nil {
++		return false
++	}
++	f := homeFlow{proto: b[9]}
++	var flags byte
++	switch f.proto {
++	case homeTCP:
++		if len(b) < 40 || b[32]>>4 < 5 || int(b[32]>>4)*4+20 > len(b) {
++			return false
++		}
++		flags = b[33]
++	case homeUDP:
++		if int(binary.BigEndian.Uint16(b[24:])) != len(b)-20 {
++			return false
++		}
++	default:
++		return false
++	}
++	localOff, remoteOff, appOff, peerOff := 12, 16, 20, 22
++	target := l.local
++	if incoming {
++		localOff, remoteOff, appOff, peerOff = 16, 12, 22, 20
++		target = l.assigned
++	}
++	f.app = binary.BigEndian.Uint16(b[appOff:])
++	if !l.policy.ports[uint32(f.proto)<<16|uint32(f.app)] || netip.AddrFrom4([4]byte(b[localOff:])) != target {
++		return false
++	}
++	f.peer = binary.BigEndian.Uint16(b[peerOff:])
++	f.remote = netip.AddrFrom4([4]byte(b[remoteOff:]))
++	if f.peer == 0 || f.remote == l.local || f.remote == l.assigned || !l.policy.allows(f.remote) {
++		return false
++	}
++	for _, ip := range l.loopback {
++		if f.remote == ip.Unmap() {
++			return false
++		}
++	}
++	if incoming && !validHomeChecksums(b) {
++		return false
++	}
++	return l.track(f, flags, incoming, time.Now())
++}
++
++func (l *HomeLink) receive(b []byte) bool {
++	if !l.match(b, true) {
++		return false
++	}
++	l.clampMSS(b)
++	rewriteHomePacket(b, 16, l.local)
++	// Never send a selected packet on to the proxy stack, even on a TUN error.
++	if l.ctx.Err() == nil {
++		_ = l.inject(b)
++	}
++	return true
++}
++
++// Return copies the packet before the stack recycles its read buffer. A full
++// queue drops just this frame; it must not stall DNS or other proxy nodes.
++func (l *HomeLink) Return(b []byte) bool {
++	if !l.match(b, false) {
++		return false
++	}
++	out := append([]byte(nil), b...)
++	l.clampMSS(out)
++	rewriteHomePacket(out, 12, l.assigned)
++	select {
++	case l.replies <- out:
++	default:
++	}
++	return true
++}
++
++func homeChecksum(data []byte, sum uint32) uint16 {
++	for len(data) >= 2 {
++		sum += uint32(binary.BigEndian.Uint16(data))
++		data = data[2:]
++	}
++	if len(data) > 0 {
++		sum += uint32(data[0]) << 8
++	}
++	for sum > 65535 {
++		sum = (sum & 65535) + (sum >> 16)
++	}
++	return ^uint16(sum)
++}
++
++func homeTransportChecksum(b []byte) uint16 {
++	pseudo := uint32(^homeChecksum(b[12:20], 0)) + uint32(b[9]) + uint32(len(b)-20)
++	return homeChecksum(b[20:], pseudo)
++}
++
++func validHomeChecksums(b []byte) bool {
++	return homeChecksum(b[:20], 0) == 0 && ((b[9] == homeUDP && binary.BigEndian.Uint16(b[26:]) == 0) || homeTransportChecksum(b) == 0)
++}
++
++func rewriteHomePacket(b []byte, offset int, to netip.Addr) {
++	addr := to.As4()
++	copy(b[offset:], addr[:])
++	b[10], b[11] = 0, 0
++	binary.BigEndian.PutUint16(b[10:], homeChecksum(b[:20], 0))
++	c := 36
++	if b[9] == homeUDP {
++		c = 26
++	}
++	b[c], b[c+1] = 0, 0
++	checksum := homeTransportChecksum(b)
++	if checksum == 0 && b[9] == homeUDP {
++		checksum = 0xffff
++	}
++	binary.BigEndian.PutUint16(b[c:], checksum)
++}
++
++// The phone's TUN MTU can exceed the OpenVPN inner MTU. Both SYN directions
++// must advertise a segment size small enough for the narrower link.
++func (l *HomeLink) clampMSS(b []byte) {
++	if b[9] != homeTCP || b[33]&2 == 0 || l.mtu < 576 || l.mtu > 65535 {
++		return
++	}
++	limit := uint16(l.mtu - 40)
++	opts := b[40 : 20+4*int(b[32]>>4)]
++	for len(opts) > 0 {
++		switch opts[0] {
++		case 0:
++			return
++		case 1:
++			opts = opts[1:]
++			continue
++		}
++		if len(opts) < 2 || opts[1] < 2 || int(opts[1]) > len(opts) {
++			return
++		}
++		if opts[0] == 2 && opts[1] == 4 && binary.BigEndian.Uint16(opts[2:]) > limit {
++			binary.BigEndian.PutUint16(opts[2:], limit)
++		}
++		opts = opts[opts[1]:]
++	}
++}
+diff --git a/adapter/outbound/clash_home_access_test.go b/adapter/outbound/clash_home_access_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..b09ecae025626c0b2c95345a4d78704064d88098
+--- /dev/null
++++ b/adapter/outbound/clash_home_access_test.go
+@@ -0,0 +1,208 @@
++package outbound
++
++import (
++	"context"
++	"encoding/binary"
++	"net/netip"
++	"strings"
++	"testing"
++	"time"
++)
++
++const testHomePolicy = `{"node":"vpn","server":"test.invalid","port":1194,"sources":["192.168.21.0/24","10.10.0.8/32"],"tcp":[8080],"udp":[5004]}`
++
++func testHomeLink(t *testing.T) (*HomeLink, context.CancelFunc) {
++	t.Helper()
++	policy, err := ParseHomeAccess(testHomePolicy)
++	if err != nil {
++		t.Fatal(err)
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	t.Cleanup(cancel)
++	return &HomeLink{ctx: ctx, policy: policy, local: netip.MustParseAddr("198.18.0.1"), assigned: netip.MustParseAddr("10.8.0.4"),
++		loopback: []netip.Addr{netip.MustParseAddr("192.168.21.200")}, mtu: 1400, inject: func([]byte) error { return nil },
++		replies: make(chan []byte, 1), flows: make(map[homeFlow]time.Time)}, cancel
++}
++
++func TestHomeAccessPolicy(t *testing.T) {
++	l, _ := testHomeLink(t)
++	if policy, err := ParseHomeAccess(""); policy != nil || err != nil {
++		t.Fatal("empty grant should disable")
++	}
++	for _, spec := range []string{"{}", testHomePolicy + "{}", strings.Replace(testHomePolicy, "8080", "0", 1), strings.Replace(testHomePolicy, "8080", "62078", 1),
++		strings.Replace(testHomePolicy, "8080", "65536", 1), strings.Replace(testHomePolicy, "192.168.21.0/24", "192.168.21.1/24", 1),
++		strings.Replace(testHomePolicy, "192.168.21.0/24", "0.0.0.0/0", 1), strings.Replace(testHomePolicy, "192.168.21.0/24", "10.0.0.0/7", 1),
++		strings.Replace(testHomePolicy, "192.168.21.0/24", "fd00::/8", 1), strings.Replace(testHomePolicy, "192.168.21.0/24", "203.0.113.0/24", 1),
++		strings.Replace(testHomePolicy, "8080", strings.Repeat("8080,", 64)+"8080", 1), strings.Replace(testHomePolicy, "8080", "443", 1),
++		strings.Replace(testHomePolicy, "8080", "5000", 1), strings.NewReplacer("8080", "", "5004", "").Replace(testHomePolicy)} {
++		if grant, err := ParseHomeAccess(spec); grant != nil || err == nil {
++			t.Errorf("unsafe grant accepted: %q", spec)
++		}
++	}
++	option := &OpenVPNOption{Name: "vpn", Server: "TEST.invalid", Port: 1194}
++	if !l.policy.matches(option) {
++		t.Error("matching literal endpoint rejected")
++	}
++	option.Port++
++	if l.policy.matches(option) {
++		t.Error("wrong port")
++	}
++	option.Port--
++	option.ProviderName = "external"
++	if l.policy.matches(option) {
++		t.Error("subscription node")
++	}
++	option.ProviderName = ""
++	option.Server = "different.invalid"
++	if l.policy.matches(option) {
++		t.Error("wrong host")
++	}
++}
++
++func homeTestPacket(proto byte, from, to string, sport, dport uint16, flags byte) []byte {
++	n := 33
++	if proto == homeTCP {
++		n = 44
++	}
++	b := make([]byte, n)
++	b[0], b[8], b[9] = 0x45, 64, proto
++	binary.BigEndian.PutUint16(b[2:], uint16(n))
++	copy(b[12:], netip.MustParseAddr(from).AsSlice())
++	binary.BigEndian.PutUint16(b[20:], sport)
++	binary.BigEndian.PutUint16(b[22:], dport)
++	if proto == homeTCP {
++		b[32], b[33] = 6<<4, flags
++		copy(b[40:], []byte{2, 4, 0x0f, 0xa0})
++	} else {
++		binary.BigEndian.PutUint16(b[24:], uint16(n-20))
++		copy(b[28:], "hello")
++	}
++	rewriteHomePacket(b, 16, netip.MustParseAddr(to))
++	return b
++}
++
++// Independently form a contiguous pseudo-header and check it byte by byte.
++func verifyHomePacket(t *testing.T, b []byte, from, to string) {
++	t.Helper()
++	if netip.AddrFrom4([4]byte(b[12:])) != netip.MustParseAddr(from) || netip.AddrFrom4([4]byte(b[16:])) != netip.MustParseAddr(to) {
++		t.Fatalf("bad translation %v", b[12:20])
++	}
++	pseudo := append([]byte{}, b[12:20]...)
++	pseudo = append(pseudo, 0, b[9], 0, byte(len(b)-20))
++	pseudo = append(pseudo, b[20:]...)
++	for _, data := range [][]byte{b[:20], pseudo} {
++		sum := 0
++		for i, v := range data {
++			sum += int(v) << (8 * (1 - i%2))
++		}
++		if sum%65535 != 0 {
++			t.Fatal("invalid checksum")
++		}
++	}
++}
++
++func TestHomeAccessRoundTrip(t *testing.T) {
++	const remote = "192.168.21.77"
++	for _, proto := range []byte{homeTCP, homeUDP} {
++		l, cancel := testHomeLink(t)
++		var injected []byte
++		l.inject = func(b []byte) error { injected = append([]byte(nil), b...); return nil }
++		port := uint16(8080)
++		if proto == homeUDP {
++			port = 5004
++		}
++		reply := homeTestPacket(proto, l.local.String(), remote, port, 12345, 0x12)
++		if l.Return(reply) {
++			t.Fatal("unsolicited traffic from device must follow normal rules")
++		}
++		if !l.receive(homeTestPacket(proto, remote, l.Address(), 12345, port, 2)) || injected == nil {
++			t.Fatal("valid request not admitted")
++		}
++		verifyHomePacket(t, injected, remote, l.local.String())
++		if !l.Return(reply) {
++			t.Fatal("matching reply not carried")
++		}
++		for i := range reply {
++			reply[i] = 0
++		}
++		out := <-l.replies
++		verifyHomePacket(t, out, l.Address(), remote)
++		if proto == homeTCP && (binary.BigEndian.Uint16(injected[42:]) != 1360 || binary.BigEndian.Uint16(out[42:]) != 1360) {
++			t.Fatal("MSS should fit narrowest MTU")
++		}
++		if proto == homeUDP && string(out[28:]) != "hello" {
++			t.Fatal("payload changed")
++		}
++		if l.Return(homeTestPacket(proto, l.local.String(), remote, port, 12346, 0x12)) {
++			t.Fatal("wrong remote port admitted")
++		}
++		cancel()
++		if l.receive(homeTestPacket(proto, remote, l.Address(), 12345, port, 2)) || l.Return(homeTestPacket(proto, l.local.String(), remote, port, 12345, 0x12)) {
++			t.Fatal("grant survived cancellation")
++		}
++	}
++}
++
++func TestHomeAccessRejectsUnmatchedPackets(t *testing.T) {
++	l, _ := testHomeLink(t)
++	l.inject = func([]byte) error { t.Fatal("unexpected delivery"); return nil }
++	for _, ip := range []string{"203.0.113.2", "192.168.21.0", "192.168.21.255", "192.168.21.200", "10.10.0.9", "10.8.0.4", "127.0.0.1"} {
++		if l.receive(homeTestPacket(homeTCP, ip, l.Address(), 12345, 8080, 2)) {
++			t.Fatal(ip)
++		}
++	}
++	const remote = "192.168.21.77"
++	req := homeTestPacket(homeTCP, remote, l.Address(), 12345, 8080, 2)
++	for n := range req {
++		if l.receive(req[:n]) {
++			t.Fatal("truncation")
++		}
++	}
++	for _, bad := range [][]byte{
++		homeTestPacket(homeTCP, remote, l.Address(), 12345, 8080, 0x12),
++		homeTestPacket(homeTCP, remote, l.Address(), 12345, 8080, 0x10),
++		homeTestPacket(homeTCP, remote, l.Address(), 12345, 8081, 2),
++		homeTestPacket(homeTCP, remote, "10.8.0.3", 12345, 8080, 2),
++		homeTestPacket(homeUDP, remote, l.Address(), 12345, 8080, 2),
++	} {
++		if l.receive(bad) {
++			t.Fatal("invalid request admitted")
++		}
++	}
++	for _, index := range []int{0, 2, 6, 8, 9, 10, 22, 32, 38} {
++		b := append([]byte{}, req...)
++		b[index] ^= 1
++		if l.receive(b) {
++			t.Fatal("corrupt header accepted")
++		}
++	}
++	b := append([]byte{}, req...)
++	b[6] = 0x20
++	rewriteHomePacket(b, 16, l.assigned)
++	if l.receive(b) {
++		t.Fatal("fragment accepted")
++	}
++}
++
++func TestHomeAccessBoundedAndExpires(t *testing.T) {
++	l, _ := testHomeLink(t)
++	now := time.Now()
++	f := homeFlow{proto: homeUDP, remote: netip.MustParseAddr("10.10.0.8"), app: 5004}
++	for port := 1; port <= maxHomeFlows; port++ {
++		f.peer = uint16(port)
++		if !l.track(f, 0, true, now) {
++			t.Fatal("limit too small")
++		}
++	}
++	f.peer++
++	if l.track(f, 0, true, now) {
++		t.Fatal("unbounded flow table")
++	}
++	later := now.Add(2 * time.Minute)
++	if !l.track(f, 0, true, later) || len(l.flows) != 1 {
++		t.Fatal("expired flows not removed")
++	}
++	if l.track(f, 0, false, later.Add(2*time.Minute)) {
++		t.Fatal("late reply escaped")
++	}
++}
+diff --git a/adapter/outbound/clash_home_discovery.go b/adapter/outbound/clash_home_discovery.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..1c40fb9103c06dd7735b2e2ce97aa371a9884396
+--- /dev/null
++++ b/adapter/outbound/clash_home_discovery.go
+@@ -0,0 +1,43 @@
++package outbound
++
++import (
++	"context"
++	C "github.com/ProjectClash/Clash/constant"
++	"net"
++	"net/netip"
++)
++
++// DiscoveryContext is cancelled together with the selected handshake or grant.
++// An address must be permitted even when no inbound app ports are enabled.
++func (l *HomeLink) DiscoveryContext(dst netip.AddrPort) (context.Context, bool) {
++	if l == nil || l.node == nil || l.policy == nil || !l.policy.discovery || l.ctx.Err() != nil || l.node.home.Load() != l {
++		return nil, false
++	}
++	ip := dst.Addr()
++	if !ip.Is4() || !ip.IsPrivate() || dst.Port() < 1024 || !l.policy.allows(ip) || ip == l.local || ip == l.assigned {
++		return nil, false
++	}
++	for _, loop := range l.loopback {
++		if ip == loop {
++			return nil, false
++		}
++	}
++	return l.ctx, true
++}
++
++// DialDiscovery always uses the already selected OpenVPN transport. Never
++// re-resolve a node by name or consult any system or default TCP dialer.
++func (l *HomeLink) DialDiscovery(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
++	if _, ok := l.DiscoveryContext(dst); !ok {
++		return nil, net.ErrClosed
++	}
++	conn, err := l.node.DialContext(ctx, &C.Metadata{NetWork: C.TCP, DstIP: dst.Addr(), DstPort: dst.Port()})
++	if err != nil {
++		return nil, err
++	}
++	if _, ok := l.DiscoveryContext(dst); !ok || ctx.Err() != nil {
++		_ = conn.Close()
++		return nil, net.ErrClosed
++	}
++	return conn, nil
++}
+diff --git a/adapter/outbound/clash_home_discovery_test.go b/adapter/outbound/clash_home_discovery_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..ccebed55d659858b42691f7c535b9a8aeae323ae
+--- /dev/null
++++ b/adapter/outbound/clash_home_discovery_test.go
+@@ -0,0 +1,61 @@
++package outbound
++
++import (
++	"context"
++	C "github.com/ProjectClash/Clash/constant"
++	"golang.org/x/sync/semaphore"
++	"net"
++	"net/netip"
++	"testing"
++)
++
++type homeBonjourFixture struct {
++	IPStack
++	dialed []netip.AddrPort
++}
++
++func (f *homeBonjourFixture) DialTCP(ctx context.Context, n string, s, d netip.AddrPort) (net.Conn, error) {
++	f.dialed = append(f.dialed, d)
++	a, b := net.Pipe()
++	b.Close()
++	return a, nil
++}
++
++func TestHomeAccessDiscoveryOnly(t *testing.T) {
++	l, cancel := testHomeLink(t)
++	s := &homeBonjourFixture{}
++	vpn := &OpenVPN{option: &OpenVPNOption{}, Base: NewBase(BaseOption{Name: "vpn", Type: C.OpenVPN}), runLock: semaphore.NewWeighted(1), running: true, runCtx: context.Background(), tunDevice: s}
++	l.node = vpn
++	vpn.home.Store(l)
++	dst := netip.MustParseAddrPort("192.168.21.14:18784")
++	if _, ok := l.DiscoveryContext(dst); ok {
++		t.Fatal("enabled without consent")
++	}
++	p, err := ParseHomeAccess(`{"node":"vpn","server":"test.invalid","port":1194,"sources":["192.168.21.0/24"],"discovery":true}`)
++	if err != nil || len(p.ports) > 0 {
++		t.Fatal("discovery-only grant requires no inbound ports", err)
++	}
++	l.policy = p
++	for _, addr := range []string{"192.168.22.14:18784", "192.168.21.0:18784", "192.168.21.255:18784", "192.168.21.200:18784", "192.168.21.14:443", "[::1]:18784"} {
++		if _, err := l.DialDiscovery(context.Background(), netip.MustParseAddrPort(addr)); err == nil {
++			t.Fatal("unexpected authorization", addr)
++		}
++	}
++	conn, err := l.DialDiscovery(context.Background(), dst)
++	if err != nil {
++		t.Fatal(err)
++	}
++	conn.Close()
++	if len(s.dialed) != 1 || s.dialed[0] != dst {
++		t.Fatal("selected tunnel was not used")
++	}
++	vpn.home.Store(nil)
++	if _, ok := l.DiscoveryContext(dst); ok {
++		t.Fatal("stale link alive")
++	}
++	vpn.home.Store(l)
++	cancel()
++	if _, ok := l.DiscoveryContext(dst); ok {
++		t.Fatal("cancelled link alive")
++	}
++}
+diff --git a/adapter/outbound/clash_home_session.go b/adapter/outbound/clash_home_session.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..344b2b9da496c60488b63ac954498760637f3457
+--- /dev/null
++++ b/adapter/outbound/clash_home_session.go
+@@ -0,0 +1,131 @@
++package outbound
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/netip"
++	"runtime"
++	"strings"
++	"time"
++
++	C "github.com/ProjectClash/Clash/constant"
++)
++
++var ErrHomeNode = errors.New("家庭访问未找到匹配的本地 OpenVPN 节点")
++var ErrHomeAddress = errors.New("家庭访问需要可用的独立 IPv4 隧道地址")
++
++type HomeDevice struct {
++	Local    netip.Addr
++	Loopback []netip.Addr
++	MTU      int
++	Inject   func([]byte) error
++}
++
++// Serve keeps one selected catalog node in use just as a live connection does.
++// It returns when that handshake dies, the user withdraws the grant, or the
++// physical network changes. The service owns retry/backoff.
++func (a *HomeAccess) Serve(ctx context.Context, proxy C.ProxyAdapter, device HomeDevice, changes <-chan struct{}, ready func(*HomeLink)) error {
++	if proxy == nil || proxy.Type() != C.OpenVPN || proxy.Name() != a.Node || proxy.ProxyInfo().ProviderName != "" {
++		return ErrHomeNode
++	}
++	if !device.Local.Is4() || !device.Local.IsGlobalUnicast() || device.Inject == nil {
++		return ErrHomeAddress
++	}
++	defer runtime.KeepAlive(proxy)
++	if wrapper, ok := proxy.(*autoCloseProxyAdapter); ok {
++		defer wrapper.dialing(ctx)()
++		proxy = wrapper.ProxyAdapter
++	}
++	if node, ok := proxy.(*catalogNode); ok {
++		expanded, err := node.acquire(false)
++		if err != nil {
++			return ErrHomeNode
++		}
++		proxy = expanded
++	}
++	o, ok := proxy.(*OpenVPN)
++	if !ok || !a.matches(o.option) {
++		return ErrHomeNode
++	}
++	connect, cancel := context.WithTimeout(ctx, 45*time.Second)
++	defer cancel()
++	if _, _, err := o.run(connect); err != nil {
++		return err
++	}
++	if err := o.runLock.Acquire(connect, 1); err != nil {
++		return err
++	}
++	client, assigned, done := o.client, o.assigned4, o.packetDone
++	o.runLock.Release(1)
++	cancel()
++	if client == nil || ctx.Err() != nil {
++		return net.ErrClosed
++	}
++	if !assigned.Is4() || !assigned.IsGlobalUnicast() || assigned == device.Local {
++		return ErrHomeAddress
++	}
++	mtu := o.option.MTU
++	if mtu == 0 {
++		mtu = 1500
++	}
++	if device.MTU > 0 && device.MTU < mtu {
++		mtu = device.MTU
++	}
++	linkCtx, stop := context.WithCancel(ctx)
++	defer stop()
++	link := &HomeLink{ctx: linkCtx, node: o, client: client, policy: a, local: device.Local, assigned: assigned, loopback: device.Loopback, mtu: mtu, inject: device.Inject,
++		replies: make(chan []byte, 128), flows: make(map[homeFlow]time.Time)}
++	// An earlier handshake can finish while the user rapidly replaces a
++	// grant. Never let it steal the new generation's receive path.
++	previous := o.home.Load()
++	if ctx.Err() != nil || (previous != nil && previous.ctx.Err() == nil) || !o.home.CompareAndSwap(previous, link) {
++		return net.ErrClosed
++	}
++	defer o.home.CompareAndSwap(link, nil)
++	ready(link)
++	// The transport serializes writes with the existing userspace IP stack.
++	// Don't block the TUN reader on a slow uplink.
++	ticker := time.NewTicker(15 * time.Second)
++	defer ticker.Stop()
++	for {
++		select {
++		case <-ctx.Done():
++			return ctx.Err()
++		case <-done:
++			return net.ErrClosed
++		case <-changes:
++			// Only this connection, never an unrelated or newer handshake.
++			if ctx.Err() == nil && o.home.Load() == link {
++				_ = client.Close()
++			}
++			return net.ErrClosed
++		case <-ticker.C:
++			if o.config.PingInterval == 0 && client.SinceSend() >= 15*time.Second {
++				ping, end := context.WithTimeout(ctx, 10*time.Second)
++				err := client.WritePing(ping)
++				end()
++				if err != nil {
++					if ctx.Err() == nil {
++						_ = client.Close()
++					}
++					return err
++				}
++			}
++		case b := <-link.replies:
++			send, end := context.WithTimeout(ctx, 15*time.Second)
++			err := client.WriteIPPacket(send, b)
++			end()
++			if err != nil {
++				if ctx.Err() == nil {
++					_ = client.Close()
++				}
++				return err
++			}
++		}
++	}
++}
++
++func (a *HomeAccess) matches(o *OpenVPNOption) bool {
++	return o != nil && o.ProviderName == "" && o.Name == a.Node && strings.EqualFold(o.Server, a.server) && o.Port == int(a.port)
++}
+diff --git a/adapter/outbound/clash_home_session_test.go b/adapter/outbound/clash_home_session_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..ac9dc7028b7f5e55e68902118c093b697316f7fd
+--- /dev/null
++++ b/adapter/outbound/clash_home_session_test.go
+@@ -0,0 +1,64 @@
++package outbound
++
++import (
++	"context"
++	"errors"
++	"net"
++	"testing"
++	"time"
++
++	C "github.com/ProjectClash/Clash/constant"
++	ovpn "github.com/ProjectClash/Clash/transport/openvpn"
++	"golang.org/x/sync/semaphore"
++)
++
++type homeFixtureStack struct{ IPStack }
++
++func (*homeFixtureStack) Close() error { return nil }
++
++func TestHomeAccessReusesAndReleasesTheSelectedSession(t *testing.T) {
++	l, _ := testHomeLink(t)
++	device := HomeDevice{Local: l.local, MTU: 1500, Inject: l.inject}
++	stopped := make(chan struct{})
++	opt := &OpenVPNOption{Name: "vpn", Server: "test.invalid", Port: 1194}
++	vpn := &OpenVPN{Base: NewBase(BaseOption{Name: "vpn", Type: C.OpenVPN}),
++		option: opt, config: &ovpn.ClientConfig{}, runLock: semaphore.NewWeighted(1), running: true,
++		runCtx: context.Background(), tunDevice: &homeFixtureStack{}, client: &ovpn.Client{},
++		assigned4: l.assigned, packetDone: stopped}
++	wrapped := NewAutoCloseProxyAdapter(vpn)
++	defer wrapped.Close()
++	never := func(*HomeLink) { t.Fatal("unexpected connection") }
++	opt.Port = 1195
++	if err := l.policy.Serve(context.Background(), wrapped, device, nil, never); !errors.Is(err, ErrHomeNode) {
++		t.Fatal(err)
++	}
++	opt.Port = 1194
++	for _, event := range []string{"revoked", "network switch", "closed"} {
++		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++		change := make(chan struct{}, 1)
++		expected := error(net.ErrClosed)
++		var connected *HomeLink
++		err := l.policy.Serve(ctx, wrapped, device, change, func(link *HomeLink) {
++			connected = link
++			if link != vpn.home.Load() || link.client != vpn.client || link.assigned != l.assigned {
++				t.Fatal("did not use the selected current handshake")
++			}
++			if err := l.policy.Serve(ctx, wrapped, device, nil, never); !errors.Is(err, net.ErrClosed) {
++				t.Fatal("simultaneous grant replaced a live one")
++			}
++			switch event {
++			case "revoked":
++				expected = context.Canceled
++				cancel()
++			case "network switch":
++				change <- struct{}{}
++			case "closed":
++				close(stopped)
++			}
++		})
++		cancel()
++		if !errors.Is(err, expected) || connected == nil || connected.ctx.Err() == nil || vpn.home.Load() != nil {
++			t.Fatalf("did not detach after %s: %v", event, err)
++		}
++	}
++}
+diff --git a/adapter/outbound/openvpn.go b/adapter/outbound/openvpn.go
+index e287607f43f1cf58d762d26af19fab8220f6064d..c7ffd122235d3a3ea46869a9a7ea20f9e43bf0be 100644
+--- a/adapter/outbound/openvpn.go
++++ b/adapter/outbound/openvpn.go
+@@ -8,6 +8,7 @@ import (
+ 	"net/netip"
+ 	"os"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/ProjectClash/Clash/common/contextutils"
+@@ -31,10 +32,13 @@ type OpenVPN struct {
+ 	resolver  resolver.Resolver
+ 	dns       []dns.NameServer
+ 
+-	runCtx    context.Context
+-	runCancel context.CancelFunc
+-	runLock   *semaphore.Weighted
+-	running   bool
++	runCtx     context.Context
++	runCancel  context.CancelFunc
++	runLock    *semaphore.Weighted
++	running    bool
++	assigned4  netip.Addr // guarded by runLock
++	packetDone <-chan struct{}
++	home       atomic.Pointer[HomeLink]
+ }
+ 
+ type OpenVPNOption struct {
+@@ -344,6 +348,13 @@ func (o *OpenVPN) startLocked(handshakeCtx context.Context) (ipStack, resolver.R
+ 		_ = tunDevice.Close()
+ 		return nil, nil, err
+ 	}
++	o.assigned4 = netip.Addr{}
++	for _, prefix := range push.Prefixes {
++		if prefix.Addr().Is4() {
++			o.assigned4 = prefix.Addr()
++			break
++		}
++	}
+ 	o.client = client
+ 	o.tunDevice = tunDevice
+ 	o.running = true
+@@ -391,6 +402,7 @@ func (o *OpenVPN) openPacketIO(ctx context.Context) (ovpn.PacketIO, error) {
+ 
+ func (o *OpenVPN) startPacketLoops() {
+ 	runCtx, runCancel := context.WithCancel(o.runCtx)
++	o.packetDone = runCtx.Done()
+ 	client := o.client
+ 	tunDevice := o.tunDevice
+ 	var stopOnce sync.Once
+@@ -442,6 +454,9 @@ func (o *OpenVPN) startPacketLoops() {
+ 				}
+ 				return
+ 			}
++			if home := o.home.Load(); home != nil && home.client == client && home.receive(packet) {
++				continue
++			}
+ 			if _, err := tunDevice.Write([][]byte{packet}, 0); err != nil {
+ 				if !errors.Is(err, net.ErrClosed) {
+ 					log.Errorln("[OpenVPN](%s) error writing to stack device: %v", o.name, err)
+diff --git a/bind/clash/config_pipeline.go b/bind/clash/config_pipeline.go
+index e7f3bb7b6320b4b79e1ded089cbcd56669c0c042..370844328f7e219164193ffbba9b19349ffff80b 100644
+--- a/bind/clash/config_pipeline.go
++++ b/bind/clash/config_pipeline.go
+@@ -74,6 +74,9 @@ func parseConfigForIOSInternal(content string, decoded *configDecode, underNE bo
+ 	applyIPStackSettings(raw, currentIPStackSettings())
+ 	startupStage("bind:normalized")
+ 	applyAppleDefaults(raw, decoded.unwritten)
++	if stageRuntime && policy.networkExtension && policy.profile == runtimeProfileIOSPacketTunnel {
++		applyLocalDNSMode(raw)
++	}
+ 	if err := validateRawConfigForIOS(raw); err != nil {
+ 		return nil, nil, err
+ 	}
+diff --git a/bind/clash/go_stack_darwin.go b/bind/clash/go_stack_darwin.go
+index 2987569748a5085d8abf2fb09697417a83b7fac4..59c09d96c22a7937b57857efdc95567886f00718 100644
+--- a/bind/clash/go_stack_darwin.go
++++ b/bind/clash/go_stack_darwin.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"io"
+ 	"net"
+ 	"net/netip"
+ 	"os"
+@@ -12,6 +13,7 @@ import (
+ 	"sync/atomic"
+ 	"time"
+ 
++	"github.com/ProjectClash/Clash/adapter/outbound"
+ 	"github.com/ProjectClash/Clash/component/resolver"
+ 	"github.com/ProjectClash/Clash/listener/sing_tun"
+ 	"github.com/ProjectClash/Clash/log"
+@@ -38,6 +40,7 @@ func init() {
+ 
+ type goStack struct {
+ 	stack   *gotun.Go
++	home    *homeEndpoint
+ 	tun     interface{ Close() error }
+ 	device  any
+ 	bridge  *goStackBridge
+@@ -109,8 +112,33 @@ func newGoStack(options sing_tun.GoStackOptions) (tun.Stack, error) {
+ 		return nil, err
+ 	}
+ 	rewriter := tun.NewIPRewriter(tun.LoopbackAddresses(device.Inet4LoopbackAddress, device.Inet6LoopbackAddress))
+-	stack.SetPacketRewrite(rewriter.Apply)
+-	running := &goStack{stack: stack, tun: goDevice, device: options.Device, bridge: bridge, logger: logger, failure: device.DeviceFailure, cancel: cancel}
++	var home *homeEndpoint
++	if len(device.Inet4Address) > 0 {
++		home = &homeEndpoint{device: outbound.HomeDevice{
++			Local: device.Inet4Address[0].Addr(), MTU: int(device.MTU),
++			Loopback: append([]netip.Addr(nil), device.Inet4LoopbackAddress...),
++			Inject: func(packet []byte) error {
++				if err := dnsContext.Err(); err != nil {
++					return err
++				}
++				frame := make([]byte, goStackBridgeHeader+len(packet))
++				frame[3] = unix.AF_INET
++				copy(frame[goStackBridgeHeader:], packet)
++				n, err := options.Device.Write(frame)
++				if err == nil && n != len(frame) {
++					return io.ErrShortWrite
++				}
++				return err
++			},
++		}}
++	}
++	stack.SetPacketRewrite(func(packet []byte) (bool, bool, []byte) {
++		if handled, back, reply := rewriter.Apply(packet); handled {
++			return handled, back, reply
++		}
++		return home.reply(packet), false, nil
++	})
++	running := &goStack{home: home, stack: stack, tun: goDevice, device: options.Device, bridge: bridge, logger: logger, failure: device.DeviceFailure, cancel: cancel}
+ 	if bridge != nil {
+ 		running.tun = bridge
+ 		running.device = nil
+@@ -171,6 +199,7 @@ func (s *goStack) Start() error {
+ 	if s.failure != nil {
+ 		go s.reportStop(s.stack.EngineStopped())
+ 	}
++	s.home.install()
+ 	return nil
+ }
+ 
+@@ -190,6 +219,7 @@ func (s *goStack) reportStop(stopped <-chan struct{}) {
+ }
+ 
+ func (s *goStack) Close() error {
++	s.home.remove()
+ 	if s.cancel != nil {
+ 		s.cancel()
+ 	}
+diff --git a/bind/clash/home_access.go b/bind/clash/home_access.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..a0d136f768229e4de19529f27e2cf5fc1b3f6967
+--- /dev/null
++++ b/bind/clash/home_access.go
+@@ -0,0 +1,202 @@
++package clash
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/ProjectClash/Clash/adapter"
++	"github.com/ProjectClash/Clash/adapter/outbound"
++	"github.com/ProjectClash/Clash/component/pause"
++	"github.com/ProjectClash/Clash/tunnel"
++)
++
++// Local, process-only permission. A YAML profile cannot grant itself a
++// path into the host. The app supplies the grant in the extension process.
++var homeAccess struct {
++	sync.Mutex
++	policy   *outbound.HomeAccess
++	service  *BoxService
++	endpoint *homeEndpoint
++	run      *homeRun
++}
++
++type homeEndpoint struct {
++	device outbound.HomeDevice
++	active atomic.Pointer[homeRun]
++}
++
++type homeRun struct {
++	ctx     context.Context
++	cancel  context.CancelFunc
++	changes chan struct{}
++	link    atomic.Pointer[outbound.HomeLink]
++	problem atomic.Pointer[string]
++}
++
++func (r *homeRun) setProblem(message string) { r.problem.Store(&message) }
++
++// SetHomeAccessJSON installs a local grant for one OpenVPN node. Passing an
++// empty string, or providing invalid input, withdraws any previous grant.
++func SetHomeAccessJSON(spec string) error {
++	policy, err := outbound.ParseHomeAccess(spec)
++	homeAccess.Lock()
++	defer homeAccess.Unlock()
++	homeAccess.policy = policy
++	restartHomeLocked()
++	return err
++}
++
++// HomeAccessStatusJSON never includes credentials, proxy names or addresses
++// other than the virtual IPv4 address assigned by the VPN server.
++func HomeAccessStatusJSON() string {
++	homeAccess.Lock()
++	defer homeAccess.Unlock()
++	status := struct {
++		State   string `json:"state"`
++		Address string `json:"address"`
++		Error   string `json:"error"`
++	}{State: "off"}
++	if homeAccess.policy != nil {
++		status.State = "waiting"
++		if r := homeAccess.run; r != nil {
++			if link := r.link.Load(); link != nil {
++				status.State, status.Address = "connected", link.Address()
++			} else if problem := r.problem.Load(); problem != nil {
++				status.State, status.Error = "error", *problem
++			}
++		}
++	}
++	data, _ := json.Marshal(status)
++	return string(data)
++}
++
++func (s *BoxService) startHomeAccess() {
++	if !s.hasLiveTun || s.platform == nil || !s.platform.UnderNetworkExtension() {
++		return
++	}
++	homeAccess.Lock()
++	defer homeAccess.Unlock()
++	homeAccess.service = s
++	restartHomeLocked()
++}
++
++func (s *BoxService) stopHomeAccess() {
++	homeAccess.Lock()
++	defer homeAccess.Unlock()
++	if homeAccess.service == s {
++		homeAccess.service = nil
++		restartHomeLocked()
++	}
++}
++
++func (e *homeEndpoint) install() {
++	if e == nil {
++		return
++	}
++	homeAccess.Lock()
++	defer homeAccess.Unlock()
++	stopHomeLocked()
++	homeAccess.endpoint = e
++	restartHomeLocked()
++}
++
++func (e *homeEndpoint) remove() {
++	if e == nil {
++		return
++	}
++	homeAccess.Lock()
++	defer homeAccess.Unlock()
++	if homeAccess.endpoint == e {
++		stopHomeLocked()
++		homeAccess.endpoint = nil
++	}
++}
++
++func (e *homeEndpoint) reply(packet []byte) bool {
++	if e != nil {
++		if r := e.active.Load(); r != nil {
++			if link := r.link.Load(); link != nil {
++				return link.Return(packet)
++			}
++		}
++	}
++	return false
++}
++
++func homeNetworkChanged() {
++	homeAccess.Lock()
++	defer homeAccess.Unlock()
++	if r := homeAccess.run; r != nil {
++		select {
++		case r.changes <- struct{}{}:
++		default:
++		}
++	}
++}
++
++func stopHomeLocked() {
++	if r := homeAccess.run; r != nil {
++		r.cancel()
++		homeAccess.endpoint.active.Store(nil)
++		homeAccess.run = nil
++	}
++}
++
++func restartHomeLocked() {
++	stopHomeLocked()
++	policy, e := homeAccess.policy, homeAccess.endpoint
++	if policy == nil || homeAccess.service == nil || e == nil {
++		return
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	r := &homeRun{ctx: ctx, cancel: cancel, changes: make(chan struct{}, 1)}
++	homeAccess.run = r
++	e.active.Store(r)
++	go r.maintain(policy, e.device)
++}
++
++func (r *homeRun) maintain(policy *outbound.HomeAccess, device outbound.HomeDevice) {
++	proxy, ok := tunnel.LookupProxy(policy.Node)
++	if !ok || proxy == nil {
++		r.setProblem(outbound.ErrHomeNode.Error())
++		return
++	}
++	proxy, release := adapter.HoldHomeNode(proxy)
++	defer release()
++	delay := time.Second
++	for r.ctx.Err() == nil {
++		if !pause.IsNetworkPaused() && !pause.IsDevicePaused() {
++			err := policy.Serve(r.ctx, proxy.Adapter(), device, r.changes, func(l *outbound.HomeLink) {
++				r.problem.Store(nil)
++				r.link.Store(l)
++				delay = time.Second
++			})
++			r.link.Store(nil)
++			if r.ctx.Err() != nil {
++				return
++			}
++			if errors.Is(err, outbound.ErrHomeNode) || errors.Is(err, outbound.ErrHomeAddress) {
++				r.setProblem(err.Error())
++				return
++			}
++			r.setProblem("家庭 VPN 暂未连通，正在自动重试")
++		}
++		timer := time.NewTimer(delay)
++		select {
++		case <-r.ctx.Done():
++			timer.Stop()
++			return
++		case <-r.changes:
++			timer.Stop()
++			delay = time.Second
++		case <-timer.C:
++			if delay < 30*time.Second {
++				delay *= 2
++			}
++		}
++	}
++}
+diff --git a/bind/clash/home_access_darwin_test.go b/bind/clash/home_access_darwin_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..08f5043242d45c2ee04995cf09dc300f880c92e5
+--- /dev/null
++++ b/bind/clash/home_access_darwin_test.go
+@@ -0,0 +1,75 @@
++package clash
++
++import (
++	"encoding/json"
++	"net/netip"
++	"testing"
++	"time"
++
++	"golang.org/x/sys/unix"
++)
++
++func TestHomeAccessGrantLifecycleOverBridge(t *testing.T) {
++	const grant = `{"node":"missing","server":"test.invalid","port":1194,"sources":["192.168.43.0/24"],"tcp":[8080],"udp":[]}`
++	defer SetHomeAccessJSON("")
++	check := func(expected string) {
++		t.Helper()
++		stop := time.Now().Add(time.Second)
++		for {
++			var v struct{ State string }
++			if json.Unmarshal([]byte(HomeAccessStatusJSON()), &v) == nil && v.State == expected {
++				return
++			}
++			if time.Now().After(stop) {
++				t.Fatalf("expected %q, got %s", expected, HomeAccessStatusJSON())
++			}
++			time.Sleep(time.Millisecond)
++		}
++	}
++	if err := SetHomeAccessJSON(grant); err != nil {
++		t.Fatal(err)
++	}
++	check("waiting")
++	svc, app, ip, _ := startServiceOverTheBridge(t, "tun:\n  enable: true\n  stack: go\nproxies: []\nrules: ['MATCH,DIRECT']\n")
++	check("error") // No matching node. Never dial an unrelated proxy.
++	homeAccess.Lock()
++	endpoint, run := homeAccess.endpoint, homeAccess.run
++	homeAccess.Unlock()
++	if endpoint == nil || run == nil || endpoint.device.Local != ip {
++		t.Fatal("incorrect endpoint")
++	}
++	packet := make([]byte, 28)
++	packet[0] = 0x45
++	packet[9] = 17
++	copy(packet[12:], netip.MustParseAddr("192.168.43.7").AsSlice())
++	copy(packet[16:], ip.AsSlice())
++	if err := endpoint.device.Inject(packet); err != nil {
++		t.Fatal(err)
++	}
++	frame := make([]byte, 128)
++	n, err := unix.Read(app, frame)
++	if err != nil || n != len(packet)+4 || frame[3] != unix.AF_INET || string(frame[4:n]) != string(packet) {
++		t.Fatalf("bad frame size %d: %v", n, err)
++	}
++	if err := SetHomeAccessJSON("invalid"); err == nil {
++		t.Fatal("bad grant accepted")
++	}
++	check("off")
++	if endpoint.active.Load() != nil || run.ctx.Err() == nil {
++		t.Fatal("old grant still active")
++	}
++	if err := SetHomeAccessJSON(grant); err != nil {
++		t.Fatal(err)
++	}
++	check("error")
++	if err := SetHomeAccessJSON(""); err != nil {
++		t.Fatal(err)
++	}
++	check("off")
++	if err := svc.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if endpoint.active.Load() != nil {
++		t.Fatal("stale endpoint after stop")
++	}
++}
+diff --git a/bind/clash/home_bonjour.go b/bind/clash/home_bonjour.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..d6d6faa516709dfe1253ee8893ded5de1a308926
+--- /dev/null
++++ b/bind/clash/home_bonjour.go
+@@ -0,0 +1,155 @@
++package clash
++
++import (
++	"context"
++	"crypto/sha256"
++	"crypto/tls"
++	"crypto/x509"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"io"
++	"mime"
++	"net"
++	"net/http"
++	"net/netip"
++	"strings"
++	"time"
++	"unicode/utf8"
++)
++
++const bonjourLimit = 96 << 10
++
++var (
++	errBonjourPairing  = errors.New("家庭设备发现配对信息无效")
++	errBonjourSession  = errors.New("请开启家庭设备发现，连接家庭 OpenVPN 节点，并将中继地址加入允许的家庭设备")
++	errBonjourRelay    = errors.New("未能通过家庭 OpenVPN 连接设备发现中继，请检查网络和配对证书")
++	errBonjourAuth     = errors.New("家庭设备发现中继拒绝访问，请重新配对")
++	errBonjourResponse = errors.New("家庭设备发现中继返回的数据无效或过大")
++)
++
++type bonjourPairing struct {
++	Version int
++	Address string
++	Port    uint16
++	Pin     string
++	Token   string
++}
++
++func parseBonjourPairing(value string) (bonjourPairing, netip.AddrPort, error) {
++	var p bonjourPairing
++	d := json.NewDecoder(strings.NewReader(value))
++	d.DisallowUnknownFields()
++	if len(value) > 2048 || d.Decode(&p) != nil || d.Decode(new(any)) != io.EOF || p.Version != 1 || p.Port < 1024 {
++		return bonjourPairing{}, netip.AddrPort{}, errBonjourPairing
++	}
++	for _, s := range []string{p.Pin, p.Token} {
++		if len(s) != 64 || strings.ToLower(s) != s {
++			return bonjourPairing{}, netip.AddrPort{}, errBonjourPairing
++		}
++		if _, err := hex.DecodeString(s); err != nil {
++			return bonjourPairing{}, netip.AddrPort{}, errBonjourPairing
++		}
++	}
++	ip, err := netip.ParseAddr(p.Address)
++	if err != nil || !ip.Is4() || !ip.IsPrivate() {
++		return bonjourPairing{}, netip.AddrPort{}, errBonjourPairing
++	}
++	return p, netip.AddrPortFrom(ip, p.Port), nil
++}
++
++// FetchHomeBonjour is available only while the locally authorized OpenVPN
++// session is live. Pairing data remains local and never appears in errors.
++func FetchHomeBonjour(pairingJSON string) (string, error) {
++	p, dst, err := parseBonjourPairing(pairingJSON)
++	if err != nil {
++		return "", err
++	}
++	homeAccess.Lock()
++	run := homeAccess.run
++	homeAccess.Unlock()
++	if run == nil {
++		return "", errBonjourSession
++	}
++	link := run.link.Load()
++	ctx, ok := link.DiscoveryContext(dst)
++	if !ok {
++		return "", errBonjourSession
++	}
++	value, err := requestBonjour(ctx, p, dst, link.DialDiscovery)
++	homeAccess.Lock()
++	defer homeAccess.Unlock()
++	if homeAccess.run != run || run.link.Load() != link || ctx.Err() != nil {
++		return "", errBonjourSession
++	}
++	return value, err
++}
++
++type discoveryDial func(context.Context, netip.AddrPort) (net.Conn, error)
++
++func requestBonjour(parent context.Context, p bonjourPairing, dst netip.AddrPort, dial discoveryDial) (string, error) {
++	ctx, cancel := context.WithTimeout(parent, 8*time.Second)
++	defer cancel()
++	// Trust only the paired leaf. Its fingerprint, validity, IP SAN and server
++	// key usage are checked in the TLS handshake, before sending the token.
++	t := &http.Transport{
++		Proxy:             nil,
++		DisableKeepAlives: true, DisableCompression: true,
++		MaxResponseHeaderBytes: 8192,
++		DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
++			if network != "tcp" || addr != dst.String() || ctx.Err() != nil {
++				return nil, errBonjourSession
++			}
++			return dial(ctx, dst)
++		},
++		TLSClientConfig: &tls.Config{
++			MinVersion:         tls.VersionTLS12,
++			InsecureSkipVerify: true, // replaced by the pinned private trust store below
++			VerifyConnection: func(state tls.ConnectionState) error {
++				if len(state.PeerCertificates) == 0 || ctx.Err() != nil {
++					return errBonjourRelay
++				}
++				leaf := state.PeerCertificates[0]
++				digest := sha256.Sum256(leaf.Raw)
++				if hex.EncodeToString(digest[:]) != p.Pin {
++					return errBonjourRelay
++				}
++				roots := x509.NewCertPool()
++				roots.AddCert(leaf)
++				_, err := leaf.Verify(x509.VerifyOptions{DNSName: dst.Addr().String(), Roots: roots})
++				return err
++			},
++		},
++	}
++	defer t.CloseIdleConnections()
++	req, err := http.NewRequestWithContext(ctx, "GET", "https://"+dst.String()+"/v1/services", nil)
++	if err != nil {
++		return "", errBonjourPairing
++	}
++	req.Header.Set("Authorization", "Bearer "+p.Token)
++	req.Header.Set("Accept", "application/json")
++	// Transport.RoundTrip never follows redirects, including to another private IP.
++	res, err := t.RoundTrip(req)
++	if err != nil {
++		return "", errBonjourRelay
++	}
++	defer res.Body.Close()
++	if res.StatusCode == 401 || res.StatusCode == 403 {
++		return "", errBonjourAuth
++	}
++	if res.StatusCode != http.StatusOK {
++		return "", errBonjourRelay
++	}
++	media, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
++	if media != "application/json" || res.ContentLength > bonjourLimit {
++		return "", errBonjourResponse
++	}
++	b, err := io.ReadAll(io.LimitReader(res.Body, bonjourLimit+1))
++	if ctx.Err() != nil {
++		return "", errBonjourSession
++	}
++	if err != nil || len(b) > bonjourLimit || !utf8.Valid(b) || !json.Valid(b) {
++		return "", errBonjourResponse
++	}
++	return string(b), nil
++}
+diff --git a/bind/clash/home_bonjour_test.go b/bind/clash/home_bonjour_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..8100492983abdc74934a8c93d2dbd62bc656f899
+--- /dev/null
++++ b/bind/clash/home_bonjour_test.go
+@@ -0,0 +1,122 @@
++package clash
++
++import (
++	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/sha256"
++	"crypto/tls"
++	"crypto/x509"
++	"fmt"
++	"io"
++	"log"
++	"math/big"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"net/netip"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func TestHomeBonjourPairing(t *testing.T) {
++	token := strings.Repeat("b", 64)
++	pin := strings.Repeat("a", 64)
++	good := fmt.Sprintf(`{"version":1,"address":"192.168.43.14","port":18784,"token":"%s","pin":"%s"}`, token, pin)
++	p, dst, err := parseBonjourPairing(good)
++	if err != nil || p.Token != token || p.Pin != pin || dst.String() != "192.168.43.14:18784" {
++		t.Fatal("pairing invalid")
++	}
++	if value, err := FetchHomeBonjour(good); err != errBonjourSession || value != "" {
++		t.Fatal("discovery requires an active link")
++	}
++	for _, bad := range []string{good + good, good + strings.Repeat(" ", 2100), strings.Replace(good, "version", "other", 1), strings.Replace(good, "18784", "443", 1), strings.Replace(good, "18784", "65536", 1), strings.Replace(good, token, strings.ToUpper(token), 1), strings.Replace(good, pin, strings.Repeat("j", 64), 1), strings.Replace(good, pin, pin[:63], 1), strings.Replace(good, "192.168.43.14", "localhost", 1), strings.Replace(good, "192.168.43.14", "127.0.0.1", 1), strings.Replace(good, "192.168.43.14", "1.1.1.1", 1)} {
++		if _, _, err := parseBonjourPairing(bad); err != errBonjourPairing {
++			t.Fatal("unsafe pairing accepted")
++		}
++	}
++}
++
++func TestHomeBonjourTLS(t *testing.T) {
++	dst := netip.MustParseAddrPort("192.168.43.14:18784")
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cert := &x509.Certificate{SerialNumber: big.NewInt(1), IPAddresses: []net.IP{dst.Addr().AsSlice()}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
++	der, err := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	p := bonjourPairing{Version: 1, Address: dst.Addr().String(), Port: dst.Port(), Pin: fmt.Sprintf("%x", sha256.Sum256(der)), Token: strings.Repeat("a", 64)}
++	const body = `{"version":1,"services":[{"type":"_airplay._tcp","name":"TV","address":"192.168.43.20","port":7000,"txt":"AA=="}]}`
++	for _, tc := range []struct {
++		name              string
++		status            int
++		contentType, body string
++		want              error
++		requests          int32
++	}{
++		{"success", 200, "application/json; charset=utf-8", body, nil, 1},
++		{"pin", 200, "application/json", body, errBonjourRelay, 0},
++		{"san", 200, "application/json", body, errBonjourRelay, 0},
++		{"redirect", 302, "application/json", body, errBonjourRelay, 1},
++		{"denied", 401, "application/json", body, errBonjourAuth, 1},
++		{"oversize", 200, "application/json", strings.Repeat(" ", bonjourLimit) + body, errBonjourResponse, 1},
++		{"mime", 200, "text/plain", body, errBonjourResponse, 1},
++		{"broken", 200, "application/json", "{", errBonjourResponse, 1},
++		{"cancel", 200, "application/json", body, errBonjourRelay, 0},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var requests atomic.Int32
++			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				requests.Add(1)
++				if r.Method != "GET" || r.URL.RequestURI() != "/v1/services" || r.Host != dst.String() || r.Header.Get("Authorization") != "Bearer "+p.Token || r.Header.Get("Accept") != "application/json" {
++					t.Error("unexpected request")
++				}
++				if tc.status == 302 {
++					w.Header().Set("Location", "https://"+dst.String()+"/unexpected")
++				}
++				w.Header().Set("Content-Type", tc.contentType)
++				w.WriteHeader(tc.status)
++				io.WriteString(w, tc.body)
++			}))
++			srv.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
++			srv.Config.ErrorLog = log.New(io.Discard, "", 0)
++			srv.StartTLS()
++			defer srv.Close()
++			target := dst
++			pair := p
++			if tc.name == "pin" {
++				pair.Pin = strings.Repeat("f", 64)
++			}
++			if tc.name == "san" {
++				target = netip.MustParseAddrPort("192.168.43.15:18784")
++				pair.Address = target.Addr().String()
++			}
++			dial := func(ctx context.Context, v netip.AddrPort) (net.Conn, error) {
++				if v != target {
++					t.Error("unexpected relay address")
++					return nil, net.ErrClosed
++				}
++				var d net.Dialer
++				return d.DialContext(ctx, "tcp", srv.Listener.Addr().String())
++			}
++			ctx, cancel := context.WithCancel(context.Background())
++			defer cancel()
++			if tc.name == "cancel" {
++				cancel()
++			}
++			got, err := requestBonjour(ctx, pair, target, dial)
++			if err != tc.want || requests.Load() != tc.requests {
++				t.Fatalf("error=%v, sent %d request(s)", err, requests.Load())
++			}
++			if (err == nil && got != body) || (err != nil && got != "") {
++				t.Fatal("bad response")
++			}
++		})
++	}
++}
+diff --git a/bind/clash/local_dns_mode.go b/bind/clash/local_dns_mode.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..14a9f94a65b1b27b855463c58e7978b03f85c8b7
+--- /dev/null
++++ b/bind/clash/local_dns_mode.go
+@@ -0,0 +1,39 @@
++package clash
++
++import (
++	"sync/atomic"
++
++	"github.com/ProjectClash/Clash/config"
++	C "github.com/ProjectClash/Clash/constant"
++)
++
++// A user preference local to the packet tunnel process. A subscription cannot
++// change it. Zero means to keep the parsed DNS mode exactly as published.
++var localDNSChoice atomic.Uint32
++
++const (
++	localDNSInherit uint32 = iota
++	localDNSFake
++	localDNSReal
++)
++
++// SetLocalDNSMode takes effect on the next tunnel start or configuration reload.
++func SetLocalDNSMode(choice string) {
++	switch choice {
++	case "fake-ip":
++		localDNSChoice.Store(localDNSFake)
++	case "redir-host":
++		localDNSChoice.Store(localDNSReal)
++	default:
++		localDNSChoice.Store(localDNSInherit)
++	}
++}
++
++func applyLocalDNSMode(raw *config.RawConfig) {
++	switch localDNSChoice.Load() {
++	case localDNSFake:
++		raw.DNS.EnhancedMode = C.DNSFakeIP
++	case localDNSReal:
++		raw.DNS.EnhancedMode = C.DNSMapping
++	}
++}
+diff --git a/bind/clash/local_dns_mode_test.go b/bind/clash/local_dns_mode_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..353df6fc83cfe744ec4da6b19cb6c1ef272b746f
+--- /dev/null
++++ b/bind/clash/local_dns_mode_test.go
+@@ -0,0 +1,85 @@
++package clash
++
++import (
++	"reflect"
++	"testing"
++
++	"github.com/ProjectClash/Clash/config"
++	C "github.com/ProjectClash/Clash/constant"
++)
++
++func TestLocalDNSModeOnlyReplacesEnhancedMode(t *testing.T) {
++	before := localDNSChoice.Load()
++	t.Cleanup(func() { localDNSChoice.Store(before) })
++	for _, test := range []struct {
++		choice            string
++		initial, expected C.DNSMode
++	}{
++		{"redir-host", C.DNSFakeIP, C.DNSMapping},
++		{"fake-ip", C.DNSMapping, C.DNSFakeIP},
++		{"inherit", C.DNSFakeIP, C.DNSFakeIP},
++		{"", C.DNSMapping, C.DNSMapping},
++		{"bad value", C.DNSNormal, C.DNSNormal},
++	} {
++		raw := config.DefaultRawConfig()
++		raw.DNS.EnhancedMode = test.initial
++		expected := *raw
++		expected.DNS.EnhancedMode = test.expected
++		SetLocalDNSMode(test.choice)
++		applyLocalDNSMode(raw)
++		if !reflect.DeepEqual(*raw, expected) {
++			t.Errorf("unexpected configuration after %q", test.choice)
++		}
++	}
++}
++
++func TestLocalDNSModeStartReloadAndPreflight(t *testing.T) {
++	before := localDNSChoice.Load()
++	devs := publishedDeviations.Load()
++	t.Cleanup(func() { localDNSChoice.Store(before); publishedDeviations.Store(devs) })
++	const profile = `
++dns:
++  enable: true
++  enhanced-mode: fake-ip
++  nameserver: [1.1.1.1]
++tun:
++  loopback-address: [10.7.0.1]
++proxies: []
++proxy-groups: []
++rules:
++  - DOMAIN,example.com,DIRECT
++  - MATCH,REJECT
++`
++	for _, test := range []struct {
++		choice, entry string
++		expected      C.DNSMode
++	}{
++		{"redir-host", deviationEntryStart, C.DNSMapping},
++		{"fake-ip", deviationEntryReload, C.DNSFakeIP},
++		{"redir-host", deviationEntryReload, C.DNSMapping},
++		{"inherit", deviationEntryReload, C.DNSFakeIP},
++	} {
++		SetLocalDNSMode(test.choice)
++		got, r, err := parseConfigForIOSRuntime(profile, true, test.entry)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if r != nil {
++			r.close()
++		}
++		if got.DNS.EnhancedMode != test.expected {
++			t.Errorf("%s/%s produced %v", test.entry, test.choice, got.DNS.EnhancedMode)
++		}
++		if len(got.Rules) != 2 || got.Rules[0].Adapter() != "DIRECT" || got.Rules[1].Adapter() != "REJECT" {
++			t.Error("rules changed")
++		}
++		loop := got.General.Tun.LoopbackAddress
++		if len(loop) != 1 || loop[0].String() != "10.7.0.1" {
++			t.Errorf("lost loopback %v", loop)
++		}
++		original, _, err := parseConfigForIOSInternal(profile, decodeConfigText(profile), true, false, false)
++		if err != nil || original.DNS.EnhancedMode != C.DNSFakeIP {
++			t.Error("overrode profile preflight")
++		}
++	}
++}
+diff --git a/bind/clash/network_reset.go b/bind/clash/network_reset.go
+index e97a4ef390bb3d62377a9b4f7aaa0d1a8ee6af4f..73a76095fda22b2e1232aa960beda5646f327155 100644
+--- a/bind/clash/network_reset.go
++++ b/bind/clash/network_reset.go
+@@ -8,6 +8,7 @@ import (
+ )
+ 
+ func resetEveryOutboundSession() int {
++	homeNetworkChanged()
+ 	seen := map[C.ProxyAdapter]struct{}{}
+ 	var adapters []C.ProxyAdapter
+ 	add := func(proxy C.Proxy) {
+diff --git a/bind/clash/service.go b/bind/clash/service.go
+index 8b3b2e61ab2249e7859d6af2c30ae0ff9055c465..b9207b18b856a93b0b52bb7bc426b13dfdd82469 100644
+--- a/bind/clash/service.go
++++ b/bind/clash/service.go
+@@ -313,6 +313,7 @@ func (s *BoxService) start(configContent string) (startErr error) {
+ 	refreshNodeCatalog()
+ 	setOOMEvidenceCoreState(true, s.startTimeUnix, s.inboundCount, s.outboundCount)
+ 	publishCoreService(s)
++	s.startHomeAccess()
+ 	startupPhase("start-return-done")
+ 	return nil
+ }
+@@ -479,6 +480,7 @@ func (s *BoxService) reload(configContent string) error {
+ 			fail(errors.New("clash: reload changes the effective tun; restart the appex instead of rebuilding utun"))
+ 			return
+ 		}
++		s.stopHomeAccess()
+ 		advanceReloadEvidence(ticket, reloadPhaseApply)
+ 		applying.Store(true)
+ 		s.runningConfigSHA256 = ""
+@@ -516,6 +518,7 @@ func (s *BoxService) reload(configContent string) error {
+ 			s.providerBytes = providerSources.bytes()
+ 		}
+ 		setOOMEvidenceCoreState(true, s.startTimeUnix, s.inboundCount, s.outboundCount)
++		s.startHomeAccess()
+ 		debug.FreeOSMemory()
+ 		done <- attachmentFailure
+ 	}()
+@@ -577,6 +580,7 @@ func (s *BoxService) Close() error {
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+ 	unpublishCoreService(s)
++	s.stopHomeAccess()
+ 	refresherDone = s.stopProviderRefreshLocked()
+ 	if !s.running {
+ 		s.stopProxyShareLocked()

@@ -83,6 +83,7 @@ struct BackupRestoreView: View {
              
              
              
+            #if !os(iOS)
             if dataScope == .ordinary {
             Section {
                 Toggle(
@@ -144,6 +145,7 @@ struct BackupRestoreView: View {
             } header: {
                 Text("iCloud")
             }
+            #endif
 
             Section {
                 Button {
@@ -261,7 +263,9 @@ struct BackupRestoreView: View {
             }
             .clashModalPresentation(.page)
         }
+        #if !os(iOS)
         .task { resolveICloud() }
+        #endif
     }
 
      

@@ -2353,9 +2353,8 @@ enum ConfigTransforms {
      
     static func droppingFieldsIOSDoesNotRun(_ root: OrderedJSON) -> OrderedJSON {
         var root = root
-        if case let .object(tun)? = root.topLevelValue("tun"), tun.contains(where: { $0.key == "loopback-address" }) {
-            root = root.settingTopLevel("tun", to: .object(tun.filter { $0.key != "loopback-address" }))
-        }
+        // Keep tun.loopback-address from the selected profile. Listener overrides and
+        // reflect rewrites keep the upstream iOS policy.
         if case let .array(listeners)? = root.topLevelValue("listeners") {
             var changed = false
             let kept = listeners.map { listener -> OrderedJSON in

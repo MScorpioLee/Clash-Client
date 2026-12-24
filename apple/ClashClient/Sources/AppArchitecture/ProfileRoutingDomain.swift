@@ -277,12 +277,10 @@ struct ProfileRoutePresetDraft: Equatable {
            !ipv6Addresses.values.allSatisfy(Self.isValidIPv6Prefix) {
             throw ProfileRoutingDraftError.invalidIPv6Prefix
         }
-        #if !os(iOS)
         if loopbackAddresses.isOverridden,
            !loopbackAddresses.values.allSatisfy(Self.isValidIPAddress) {
             throw ProfileRoutingDraftError.invalidLoopbackAddress
         }
-        #endif
         if [includedRouteSets, excludedRouteSets].contains(where: {
             $0.isOverridden && !$0.values.allSatisfy(Self.isValidRouteSetName)
         }) {
@@ -303,9 +301,7 @@ struct ProfileRoutePresetDraft: Equatable {
         includedRouteSets.apply(key: "route-address-set", to: &patch)
         excludedRouteSets.apply(key: "route-exclude-address-set", to: &patch)
         ipv6Addresses.apply(key: "inet6-address", to: &patch)
-        #if !os(iOS)
         loopbackAddresses.apply(key: "loopback-address", to: &patch)
-        #endif
         patch.tunSet("strict-route", strictRoute.boolValue)
         patch.tunSet("endpoint-independent-nat", endpointIndependentNAT.boolValue)
         patch.tunSet("udp-timeout", udpTimeout)

@@ -1,6 +1,6 @@
 name: ClashClient
 options:
-  bundleIdPrefix: org.example.clash
+  bundleIdPrefix: org.example.clashloop
   createIntermediateGroups: true
   deploymentTarget:
     iOS: '15.0'
@@ -8,15 +8,15 @@ options:
     tvOS: '17.0'
 settings:
   base:
-    CLASH_BUNDLE_BASE: org.example.clash
+    CLASH_BUNDLE_BASE: org.example.clashloop
     CLASH_APP_GROUP: group.$(CLASH_BUNDLE_BASE)
     CLASH_ICLOUD_CONTAINER: iCloud.$(CLASH_BUNDLE_BASE)
     CLASH_DEVELOPMENT_TEAM: ''
     SWIFT_VERSION: '5.9'
     GENERATE_INFOPLIST_FILE: true
-    CURRENT_PROJECT_VERSION: 1
-    MARKETING_VERSION: 1.0.9
-    CLASH_SOURCE_REVISION: source-build
+    CURRENT_PROJECT_VERSION: 4
+    MARKETING_VERSION: 1.0.21
+    CLASH_SOURCE_REVISION: 58383bd-loop.4
     OTHER_LDFLAGS:
     - -lresolv
 packages:
@@ -101,43 +101,12 @@ targets:
         - UIInterfaceOrientationLandscapeLeft
         - UIInterfaceOrientationLandscapeRight
         NSCameraUsageDescription: Scan a subscription QR code to import a profile.
-        NSLocalNetworkUsageDescription: Test DNS servers on your network, and let
-          other devices use this device's proxy.
+        NSBonjourServices: ['_airplay._tcp', '_raop._tcp']
+        NSLocalNetworkUsageDescription: Check local DNS, share the proxy, and discover home AirPlay devices when enabled.
         CFBundleURLTypes:
         - CFBundleTypeRole: Editor
           CFBundleURLSchemes:
-          - clash
-          - clashmeta
-          - flclash
-          - clash
-        - CFBundleTypeRole: Viewer
-          CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER).node-link
-          CFBundleURLSchemes:
-          - vmess
-          - vless
-          - trojan
-          - trojan-go
-          - ss
-          - ssr
-          - snell
-          - socks
-          - socks5
-          - socks5h
-          - ssocks
-          - ssocks5
-          - hysteria
-          - hy
-          - hysteria2
-          - hy2
-          - hysteria2+realm
-          - hy2+realm
-          - tuic
-          - wireguard
-          - wg
-          - masque
-          - anytls
-          - mierus
-          - sub
+          - clashloop
         CFBundleDocumentTypes:
         - CFBundleTypeName: YAML Configuration
           CFBundleTypeRole: Viewer
@@ -150,11 +119,6 @@ targets:
         UIBackgroundModes:
         - fetch
         - processing
-        NSUbiquitousContainers:
-          iCloud.org.example.clash:
-            NSUbiquitousContainerIsDocumentScopePublic: true
-            NSUbiquitousContainerName: Clash
-            NSUbiquitousContainerSupportedFolderLevels: Any
     entitlements:
       path: ClashClient.entitlements
       properties:
@@ -162,14 +126,6 @@ targets:
         - $(CLASH_APP_GROUP)
         com.apple.developer.networking.networkextension:
         - packet-tunnel-provider
-        com.apple.developer.networking.wifi-info: true
-        com.apple.developer.icloud-services:
-        - CloudDocuments
-        - CloudKit
-        com.apple.developer.icloud-container-identifiers:
-        - $(CLASH_ICLOUD_CONTAINER)
-        com.apple.developer.ubiquity-container-identifiers:
-        - $(CLASH_ICLOUD_CONTAINER)
     dependencies:
     - package: ClashClientKit
     - package: ClashClientUI
@@ -277,13 +233,14 @@ targets:
         - $(CLASH_APP_GROUP)
         com.apple.developer.networking.networkextension:
         - packet-tunnel-provider
-        com.apple.developer.networking.wifi-info: true
     info:
       path: Extension/Info.plist
       properties:
         CFBundleDisplayName: Clash
-        CFBundleShortVersionString: '1.0'
-        CFBundleVersion: '1'
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSBonjourServices: ['_airplay._tcp', '_raop._tcp']
+        NSLocalNetworkUsageDescription: Check local DNS, share the proxy, and discover home AirPlay devices when enabled.
         NSExtension:
           NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider

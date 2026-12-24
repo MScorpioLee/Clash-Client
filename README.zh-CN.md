@@ -1,3 +1,13 @@
+## iPhone 定制版 1.0.21 (4)
+
+本分支为非官方 iOS 定制版。支持本地回环、DNS 模式切换、OpenVPN 家庭访问和 AirPlay 设备发现。
+
+[使用与配对](custom/README.md) · [编译与重签](custom/SDK.md) · [家庭中继](custom/relay/README.md) · [内核补丁](custom/core.patch)
+
+以下为上游项目说明。
+
+---
+
 <p align="center">
   <img src="https://clash.md/brand/clash-app-icon.png" width="128" height="128" alt="Clash">
 </p>

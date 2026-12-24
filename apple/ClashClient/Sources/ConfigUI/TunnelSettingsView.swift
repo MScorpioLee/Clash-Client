@@ -49,6 +49,21 @@ struct TunnelSettingsView: View {
 
     var body: some View {
         ClashMacSettingsFormContainer {
+#if os(iOS)
+            LocalDNSModeSection()
+
+            Section {
+                NavigationLink {
+                    HomeAccessSettingsView(vpn: vpn)
+                } label: {
+                    Label("家庭访问（OpenVPN）", systemImage: "house")
+                }
+                .accessibilityIdentifier("tunnel.homeAccess")
+            } footer: {
+                Text("通过家庭 OpenVPN 发现隔空播放设备，或允许指定的家庭设备连接本机服务。")
+            }
+#endif
+
             Section {
                  
                  

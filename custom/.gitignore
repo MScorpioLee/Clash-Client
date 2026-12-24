@@ -1,0 +1,13 @@
+**/state/
+**/.env
+*.ovpn
+*.p12
+*.pfx
+*.pem
+*.key
+*.mobileprovision
+*.ipa
+Clash-Home.json
+pairing.json
+*.log
+__pycache__/

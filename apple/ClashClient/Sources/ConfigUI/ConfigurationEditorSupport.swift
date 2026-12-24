@@ -941,7 +941,7 @@ extension ConfigurationSectionKeys {
      
      
     #if os(iOS)
-    static let hiddenOnThisPlatform: Set<String> = ["tun.loopback-address", "listeners[*].loopback-address"]
+    static let hiddenOnThisPlatform: Set<String> = ["listeners[*].loopback-address"]
     #else
     static let hiddenOnThisPlatform: Set<String> = []
     #endif

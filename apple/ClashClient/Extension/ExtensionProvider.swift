@@ -112,6 +112,9 @@ private struct PhysicalPathEvent {
 }
 
 final class ExtensionProvider: NSObject {
+#if os(iOS)
+    private let homeBonjour = HomeBonjourCoordinator()
+#endif
     private let tunnelProvider: NEPacketTunnelProvider
      
      
@@ -1631,6 +1634,9 @@ final class ExtensionProvider: NSObject {
          
          
         var enteredTheCore = false
+#if os(iOS)
+        var startupHomeAccess = ""
+#endif
         let result = ClashStartRecovery.run(
             state: &state, now: now, core: Self.coreIdentity, pathSignature: pathSignature,
             userInitiated: userInitiated, published: published, fallbackYAML: published == nil ? yaml : nil,
@@ -1656,7 +1662,14 @@ final class ExtensionProvider: NSObject {
              
              
              
-            willStart: { candidate in service.setSelectionProfile(candidate?.profileID ?? "") },
+            willStart: { candidate in
+                service.setSelectionProfile(candidate?.profileID ?? "")
+#if os(iOS)
+                startupHomeAccess = HomeAccessPolicy.json(in: container, for: candidate?.profileID)
+                Self.installHomeAccess(startupHomeAccess)
+                ClashSetLocalDNSMode(LocalDNSMode.selected(in: UserDefaults(suiteName: appGroupID)).rawValue)
+#endif
+            },
             start: { yaml in
                 enteredTheCore = true
                  
@@ -1703,6 +1716,12 @@ final class ExtensionProvider: NSObject {
                 withStateLock {
                     runningConfiguration = runningStored.map { .init(profileID: $0.profileID, revision: $0.revision) }
                 }
+#if os(iOS)
+                // The user can revoke access while the provider is still connecting, before IPC is available.
+                let latest = HomeAccessPolicy.json(in: container, for: runningStored?.profileID)
+                if latest != startupHomeAccess { Self.installHomeAccess(latest) }
+                homeBonjour.configure(runningStored?.profileID)
+#endif
                 record(recovered ? .recoveredFromLastKnownGood : .started,
                        errorClass: warning == nil ? nil : ClashCoreOutcomeCommitted, message: warning,
                        running: runningStored, quarantined: quarantine(newlyQuarantined))
@@ -1849,6 +1868,35 @@ final class ExtensionProvider: NSObject {
         return "\(last.interfaceType):\(last.interfaceName)"
     }
 
+#if os(iOS)
+    @discardableResult
+    private static func applyHomeAccess(_ profileID: String?) -> Bool {
+        installHomeAccess(HomeAccessPolicy.json(in: ClashAppIdentifiers.appGroupContainer, for: profileID))
+    }
+
+    @discardableResult
+    private static func installHomeAccess(_ spec: String) -> Bool {
+        var error: NSError?
+        guard ClashSetHomeAccessJSON(spec, &error) else {
+            _ = ClashSetHomeAccessJSON("", nil)
+            ClashLogStore.shared.append("家庭访问设置无效，已停用。", stream: .app, level: .warning)
+            return false
+        }
+        return true
+    }
+
+    private func refreshHomeAccess() -> Data {
+        reloadRecordLock.lock()
+        defer { reloadRecordLock.unlock() }
+        guard !startSettling else { return jsonError("隧道正在启动，请稍后再试。") }
+        let profileID = withStateLock { runningConfiguration?.profileID }
+        homeBonjour.stop()
+        guard Self.applyHomeAccess(profileID) else { return jsonError("家庭访问设置无效。") }
+        homeBonjour.configure(profileID)
+        return okJSON()
+    }
+#endif
+
     private func stagedConfig() throws -> StoredConfiguration {
         guard let container = ClashAppIdentifiers.appGroupContainer
         else { throw ExtensionError.appGroupUnavailable }
@@ -1991,6 +2039,7 @@ final class ExtensionProvider: NSObject {
         stopPathMonitor()
 #if os(iOS)
         networkModeTunnel.stopped()
+        homeBonjour.stop()
 #endif
 #if os(macOS)
         stopRouteTableWatch()
@@ -2058,6 +2107,9 @@ final class ExtensionProvider: NSObject {
     }
 
     func sleep() {
+#if os(iOS)
+        homeBonjour.stop()
+#endif
         pathLock.lock()
         providerSleepCount &+= 1
         let count = providerSleepCount
@@ -2075,6 +2127,9 @@ final class ExtensionProvider: NSObject {
         let count = providerWakeCount
         pathLock.unlock()
         currentService?.wake()
+#if os(iOS)
+        homeBonjour.configure(withStateLock { runningConfiguration?.profileID })
+#endif
         ClashLogStore.shared.append("provider wake  n=\(count)", stream: .app)
     }
 
@@ -2194,6 +2249,12 @@ final class ExtensionProvider: NSObject {
             return jsonObject(reloadEnvelope.statusReply(to: req))
 
 
+#if os(iOS)
+        case "homeAccessStatus": return Data(ClashHomeAccessStatusJSON().utf8)
+        case "homeBonjourStatus": return homeBonjour.snapshot(refresh: false)
+        case "refreshHomeBonjour": return homeBonjour.snapshot(refresh: true)
+        case "refreshHomeAccess": return refreshHomeAccess()
+#endif
         case "status": return Data(ClashStatusJSON().utf8)
         case "traffic": return Data(ClashTrafficJSON().utf8)
         case "connections": return Data(ClashConnectionsJSON().utf8)
@@ -2689,6 +2750,11 @@ final class ExtensionProvider: NSObject {
             service.setSelectionProfile(stored.profileID)  
 #if os(iOS)
             networkModeTunnel.reloadStarting()
+            homeBonjour.stop()
+            ClashSetLocalDNSMode(LocalDNSMode.selected(in: defaults).rawValue)
+            if self.withStateLock({ self.runningConfiguration?.profileID }) != stored.profileID {
+                Self.applyHomeAccess(nil)
+            }
 #endif
              
              
@@ -2702,6 +2768,8 @@ final class ExtensionProvider: NSObject {
             )
             self.recordReload(verdict, requested: requested)
 #if os(iOS)
+            Self.applyHomeAccess(self.withStateLock { self.runningConfiguration?.profileID })
+            self.homeBonjour.configure(self.withStateLock { self.runningConfiguration?.profileID })
             networkModeTunnel.reloadEnded()
 #endif
 #if os(tvOS)
@@ -3105,14 +3173,13 @@ extension ExtensionProvider: ClashPlatformInterfaceProtocol {
          
          
          
-        #if os(iOS)
-        let loopback4: [NEIPv4Route] = []
-        let loopback6: [NEIPv6Route] = []
-        #else
         let loopback4 = options.getInet4LoopbackAddress().map(collectV4Routes) ?? []
         let loopback6 = options.getInet6LoopbackAddress().map(collectV6Routes) ?? []
-        #endif
+        #if os(iOS)
+        let loopbackConfigured = !v4Addr.isEmpty && !loopback4.isEmpty
+        #else
         let loopbackConfigured = false
+        #endif
         let splitTable = ClashTunnelRouteShaping.usesSplitTable(
             strictRoute: options.getStrictRoute(), enforceRoutes: enforceRoutes,
             loopbackConfigured: loopbackConfigured, switches: routeShapeSwitches

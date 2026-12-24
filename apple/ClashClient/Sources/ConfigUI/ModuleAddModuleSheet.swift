@@ -454,7 +454,7 @@ struct ModuleQuickAddCard: View {
  
  
 enum ModuleInstallLink {
-    private static let schemes: Set<String> = [#"clash"#, #"clash"#]
+    private static let schemes: Set<String> = [#"clash"#, #"clashloop"#]
     private static let name = #"install-module"#
 
      
