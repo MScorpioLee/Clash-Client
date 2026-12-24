@@ -17,12 +17,12 @@ final class HomeBonjourPublisher: @unchecked Sendable {
     func update(_ services: [HomeBonjourService]) {
         queue.sync {
             guard !services.isEmpty else { state.clear(); return }
-            guard services.count <= 32 else { state.reject(); return }
+            guard services.count <= HomeBonjourTypes.publishLimit else { state.reject(); return }
             let incoming = Set(services)
             var names = Set<String>()
             for service in incoming {
                 guard Entry.valid(service),
-                      names.insert(service.type + "/" + service.name.lowercased()).inserted
+                      names.insert(service.identity).inserted
                 else { state.reject(); return }
             }
             state.issue = nil
@@ -41,14 +41,14 @@ final class HomeBonjourPublisher: @unchecked Sendable {
 
     func stop() { queue.sync { state.clear() } }
 
-    func status() -> (count: Int, error: String?) {
+    func status() -> (count: Int, error: String?, active: Set<String>) {
         queue.sync {
             let entries = state.records.values
-            let count = entries.filter { $0.registered }.count
+            let active = Set(state.records.compactMap { $0.value.registered ? $0.key.identity : nil })
             if let code = entries.compactMap({ $0.failure }).first {
-                return (count, "本机 Bonjour 注册失败（\(code)）。")
+                return (active.count, "部分服务未能在本机发布（\(code)）。", active)
             }
-            return (count, state.issue)
+            return (active.count, state.issue, active)
         }
     }
 
@@ -106,18 +106,8 @@ final class HomeBonjourPublisher: @unchecked Sendable {
         }
 
         static func valid(_ service: HomeBonjourService) -> Bool {
-            guard service.type == "_airplay._tcp" || service.type == "_raop._tcp",
-                  (1...63).contains(service.name.utf8.count),
-                  service.name.rangeOfCharacter(from: .controlCharacters) == nil,
-                  (1...65535).contains(service.port),
-                  service.address.utf8.count <= 15, !service.address.utf8.contains(0),
-                  let address = IPv4AddressBytes.parse(service.address),
-                  address.isPrivate,
-                  service.txt.utf8.count <= 5464, let data = Data(base64Encoded: service.txt),
-                  data.count <= 4096 else { return false }
-            var i = 0
-            while i < data.count { i += Int(data[i]) + 1 }
-            return i == data.count
+            guard service.canPublish, let ip = HomeBonjourPairing.ipv4(service.address) else { return false }
+            return service.valid(on: ip)
         }
 
         func start() {

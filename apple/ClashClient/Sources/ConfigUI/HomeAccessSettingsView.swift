@@ -26,6 +26,8 @@ struct HomeAccessSettingsView: View {
     @State private var pairingHint = ""
     @State private var snapshot: HomeBonjourSnapshot?
     @State private var refreshing = false
+    @State private var showingCatalog = false
+    @State private var allowedTypes = HomeBonjourTypes.airPlay
     @State private var saved: HomeAccessPolicy?
     @State private var loading = true
     @State private var saving = false
@@ -126,6 +128,10 @@ struct HomeAccessSettingsView: View {
                 pairingHint = "未读取配对文件，请重新选择。"
             }
         }
+        .sheet(isPresented: $showingCatalog) {
+            HomeBonjourCatalogView(snapshot: $snapshot, allowed: saved?.allowedTypes ?? [],
+                                   refresh: { await readBonjour(refresh: true) })
+        }
         .navigationTitle("家庭访问")
         .navigationBarTitleDisplayMode(.inline)
         .task { if loading { await load() } }
@@ -202,26 +208,49 @@ struct HomeAccessSettingsView: View {
                 }
                 Button("使用本机配对文件") { importPairing(localFile, local: true) }
                 Button("选择配对文件…") { selectingFile = true }
-                if paired {
-                    HStack {
-                        Text(discoveryStatus).foregroundStyle(.secondary)
-                        Spacer()
-                        Button("刷新") { Task { await readBonjour(refresh: true) } }
-                            .disabled(refreshing)
+                if pairing != nil {
+                    NavigationLink {
+                        HomeBonjourSharingView(selection: $allowedTypes)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("向本机 App 发布")
+                            Text(sharingStatus).font(.subheadline).foregroundStyle(.secondary)
+                        }
                     }
+                    if paired && allowedTypes != saved?.allowedTypes {
+                        Text("发布范围已更改，请点「保存并应用」。").font(.footnote)
+                    }
+                }
+                if paired {
+                    Button { showingCatalog = true } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Label("浏览 Bonjour 服务", systemImage: "network")
+                                Text(discoveryStatus).font(.subheadline).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                        }
+                        .frame(minHeight: 44)
+                    }
+                    .accessibilityIdentifier("homeAccess.bonjourCatalog")
+                    Button {
+                        Task { await readBonjour(refresh: true) }
+                    } label: {
+                        if refreshing || snapshot?.refreshing == true {
+                            ProgressView("正在刷新")
+                        } else {
+                            Label("刷新", systemImage: "arrow.clockwise")
+                        }
+                    }
+                    .disabled(refreshing || snapshot?.refreshing == true)
                     if let error = snapshot?.error, !error.isEmpty {
                         Text(error).font(.footnote).foregroundStyle(.secondary)
                     }
-                    if snapshot?.state == "ready", snapshot?.services.isEmpty == true {
-                        Text("中继已连接，未发现设备。请确认家里的电视或音箱已唤醒并开启隔空播放。")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                    ForEach(snapshot?.services ?? [], id: \.self) { service in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(service.name)
-                            Text("\(service.type == "_raop._tcp" ? "RAOP" : "AirPlay") · \(service.address):\(service.port)")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
+                    if snapshot?.legacy == true {
+                        Text("当前中继仅返回隔空播放服务。升级家庭中继后可发现更多类型。").font(.footnote)
+                    } else if snapshot?.state == "ready", snapshot?.services.isEmpty == true {
+                        Text("中继已连接，暂未发现服务。请确认设备已开启局域网发现。").font(.footnote)
                     }
                     HStack {
                         Text("系统 AirPlay 选择器")
@@ -233,7 +262,7 @@ struct HomeAccessSettingsView: View {
             if !pairingHint.isEmpty { Text(pairingHint).font(.footnote).foregroundStyle(.secondary) }
         } footer: {
             if discovery {
-                Text("请使用可信家庭中继生成的 JSON，核对地址后保存并应用。保存成功后会删除本机文稿中本次使用的 Clash-Home.json。列表显示中继发现的服务，能否在系统选择器中显示和播放由 iOS 和接收设备决定。")
+                Text("请使用可信家庭中继生成的 JSON，核对地址后保存并应用。保存成功后会删除本机文稿中本次使用的 Clash-Home.json。可浏览中继发现的全部服务。发布仅限此设备，不会对外开放端口。")
             }
         }
         .disabled(saving)
@@ -248,6 +277,13 @@ struct HomeAccessSettingsView: View {
     private var paired: Bool {
         discovery && pairing != nil && pairing == saved?.pairing &&
             selected == saved?.selected && profileID == saved?.profileID
+    }
+
+    private var sharingStatus: String {
+        if allowedTypes.isEmpty { return "仅在 Clash 中查看" }
+        if allowedTypes == HomeBonjourTypes.airPlay { return "仅隔空播放与音频" }
+        if allowedTypes == HomeBonjourTypes.supported { return "所有兼容类型" }
+        return "自选 \(allowedTypes.count) 种类型"
     }
 
     private var discoveryStatus: String {
@@ -286,6 +322,7 @@ struct HomeAccessSettingsView: View {
             pairingHint = "无法读取有效配对，请选择不超过 1 KB 的中继 JSON 文件。"
             return
         }
+        if candidate != pairing { allowedTypes = HomeBonjourTypes.airPlay }
         pairing = candidate
         localPairingData = local ? data : nil
         if sources.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { sources = candidate.address }
@@ -295,6 +332,7 @@ struct HomeAccessSettingsView: View {
 
     private func clearPairing() {
         pairing = nil
+        allowedTypes = HomeBonjourTypes.airPlay
         localPairingData = nil
         pairingHint = ""
         snapshot = nil
@@ -304,10 +342,10 @@ struct HomeAccessSettingsView: View {
         guard paired, let session = vpn.session else { snapshot = nil; return }
         if refresh { refreshing = true }
         defer { if refresh { refreshing = false } }
-        let previous = pairing
+        let previous = saved
         let reply = await ClashClient(session: session).send(
             ["cmd": refresh ? "refreshHomeBonjour" : "homeBonjourStatus"], timeoutNanoseconds: 2_000_000_000)
-        guard paired, pairing == previous else { return }
+        guard paired, saved == previous else { return }
         snapshot = reply.flatMap { try? JSONDecoder().decode(HomeBonjourSnapshot.self, from: $0) }
     }
 
@@ -393,6 +431,7 @@ struct HomeAccessSettingsView: View {
             tcp = saved.tcp
             udp = saved.udp
             pairing = saved.pairing
+            allowedTypes = saved.allowedTypes
             discovery = pairing != nil
         }
         loading = false
@@ -420,7 +459,8 @@ struct HomeAccessSettingsView: View {
                     feedback = "请先导入配对文件，或关闭家庭设备发现。"
                     return
                 }
-                grant = try HomeAccessPolicy(profileID: profileID, node: selected, sources: sources, tcp: tcp, udp: udp, pairing: discovery ? pairing : nil)
+                grant = try HomeAccessPolicy(profileID: profileID, node: selected, sources: sources, tcp: tcp, udp: udp, pairing: discovery ? pairing : nil,
+                                             publishedTypes: discovery ? allowedTypes.sorted() : nil)
                 let current = await currentNodes()
                 guard current.profileID == profileID, current.revision == revision, current.nodes.contains(selected) else {
                     feedback = "当前配置或家庭节点已变更，未保存。请返回并重新打开家庭访问。"
@@ -428,7 +468,7 @@ struct HomeAccessSettingsView: View {
                 }
             }
             try HomeAccessPolicy.save(grant, in: ClashAppIdentifiers.appGroupContainer)
-            if saved?.selected != grant?.selected { snapshot = nil; status = nil }
+            if saved != grant { snapshot = nil; status = nil }
             saved = grant
             enabled = !disable
             pairingHint = ""

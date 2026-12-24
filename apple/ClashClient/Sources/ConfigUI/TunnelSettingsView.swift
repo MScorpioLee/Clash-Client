@@ -64,7 +64,7 @@ struct TunnelSettingsView: View {
                 }
                 .accessibilityIdentifier("tunnel.homeAccess")
             } footer: {
-                Text("通过家庭 OpenVPN 发现隔空播放设备，或允许指定的家庭设备连接本机服务。")
+                Text("通过家庭 OpenVPN 查找 Bonjour 服务，或允许指定的家庭设备连接本机服务。")
             }
 #endif
 

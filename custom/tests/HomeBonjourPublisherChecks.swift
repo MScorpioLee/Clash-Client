@@ -122,6 +122,31 @@ private final class Browser {
         precondition(publisher.status().count == 0)
         print("Local-only A, SRV, binary TXT, AirPlay, RAOP, deduplication, removal and stop passed")
 
+        // Different services on one host may use the same display name.
+        let files = HomeBonjourService(type: "_smb._tcp", name: nonce, address: video.address,
+                                       port: 445, txt: "AA==")
+        let udp = HomeBonjourService(type: "_hap._udp", name: nonce, address: video.address,
+                                     port: 4567, txt: wire)
+        let smbBrowser = Browser(files)
+        let udpBrowser = Browser(udp)
+        smbBrowser.start()
+        udpBrowser.start()
+        publisher.update([files, udp])
+        wait { publisher.status().count == 2 || publisher.status().error != nil }
+        precondition(publisher.status().error == nil && publisher.status().active == [files.identity, udp.identity])
+        for browser in [smbBrowser, udpBrowser] {
+            browser.expect(true)
+            browser.resolve()
+            browser.checkAddress()
+        }
+        publisher.update([udp])
+        smbBrowser.expect(false)
+        precondition(publisher.status().active == [udp.identity])
+        publisher.stop()
+        udpBrowser.expect(false)
+        precondition(publisher.status().active.isEmpty)
+        print("Local-only SMB and UDP discovery, empty TXT, active identities and selective withdrawal passed")
+
         let shortLease = HomeBonjourPublisher(lease: 1)
         shortLease.update([video])
         v.expect(true)
@@ -132,7 +157,9 @@ private final class Browser {
         v.expect(false)
         precondition(shortLease.status().count == 0 && shortLease.status().error != nil)
         let invalid = [
-            HomeBonjourService(type: "_ssh._tcp", name: nonce, address: video.address, port: 22, txt: wire),
+            HomeBonjourService(type: "_unknown._tcp", name: nonce, address: video.address, port: 22, txt: wire),
+            HomeBonjourService(type: files.type, name: nonce, address: video.address, port: 445,
+                               txt: "AA==", txtOmitted: true),
             HomeBonjourService(type: video.type, name: nonce, address: "8.8.8.8", port: video.port, txt: wire),
             HomeBonjourService(type: video.type, name: nonce, address: video.address, port: 0, txt: wire),
             HomeBonjourService(type: video.type, name: nonce, address: video.address, port: video.port, txt: "Bg=="),
@@ -142,6 +169,12 @@ private final class Browser {
             publisher.update([bad])
             precondition(publisher.status().count == 0 && publisher.status().error != nil)
         }
+        let oversized = (0...HomeBonjourTypes.publishLimit).map {
+            HomeBonjourService(type: files.type, name: "\(nonce)-\($0)", address: files.address,
+                               port: files.port, txt: files.txt)
+        }
+        publisher.update(oversized)
+        precondition(publisher.status().active.isEmpty && publisher.status().error != nil)
         publisher.update([])
         precondition(publisher.status().count == 0 && publisher.status().error == nil)
         publisher.update([video])

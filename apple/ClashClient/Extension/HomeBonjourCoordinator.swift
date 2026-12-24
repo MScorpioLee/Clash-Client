@@ -18,6 +18,8 @@ final class HomeBonjourCoordinator: @unchecked Sendable {
     private var next = DispatchTime.now()
     private var state = "off"
     private var issue: String?
+    private var limited = false
+    private var legacy = false
     private var records: [HomeBonjourService] = []
 
     func configure(_ profileID: String?) {
@@ -43,6 +45,8 @@ final class HomeBonjourCoordinator: @unchecked Sendable {
         fetching = false
         address = nil
         records = []
+        limited = false
+        legacy = false
         next = .now()
         state = newState
         issue = nil
@@ -77,7 +81,7 @@ final class HomeBonjourCoordinator: @unchecked Sendable {
     }
 
     private func poll(force: Bool = false) {
-        guard let pairing = grant?.pairing, connected(), !fetching, force || DispatchTime.now() >= next else { return }
+        guard let current = grant, let pairing = current.pairing, connected(), !fetching, force || DispatchTime.now() >= next else { return }
         fetching = true
         if records.isEmpty { state = "fetching" }
         issue = nil
@@ -87,13 +91,15 @@ final class HomeBonjourCoordinator: @unchecked Sendable {
             let json = (try? JSONEncoder().encode(pairing)) ?? Data()
             var error: NSError?
             let raw = ClashFetchHomeBonjour(String(decoding: json, as: UTF8.self), &error)
-            let rows = error == nil ? HomeBonjourResponse.validated(raw, for: pairing) : nil
+            let response = error == nil ? HomeBonjourResponse.decode(raw, for: pairing) : nil
             let message = error?.localizedDescription
             queue.async { [weak self] in
                 guard let self, generation == ticket, connected(), generation == ticket else { return }
                 fetching = false
                 next = .now() + .seconds(20)
-                guard let rows else {
+                guard let response else {
+                    limited = false
+                    legacy = false
                     publisher.stop()
                     records = []
                     state = "error"
@@ -104,8 +110,12 @@ final class HomeBonjourCoordinator: @unchecked Sendable {
                     issue = allowed.first { message?.contains($0) == true } ?? "无法读取家庭设备，请检查中继与配对文件。"
                     return
                 }
-                publisher.update(rows)
-                records = rows.map(\.summary)
+                let eligible = response.toPublish(allowing: current.allowedTypes)
+                let maximum = HomeBonjourTypes.publishLimit
+                limited = response.truncated == true || eligible.count > maximum
+                legacy = response.catalog == nil
+                publisher.update(Array(eligible.prefix(maximum)))
+                records = response.combined.map(\.summary)
                 state = "ready"
             }
         }
@@ -115,8 +125,11 @@ final class HomeBonjourCoordinator: @unchecked Sendable {
         queue.sync {
             if refresh { poll(force: true) }
             let status = publisher.status()
-            let response = HomeBonjourSnapshot(state: state, published: status.count,
-                                                error: issue ?? status.error, services: records)
+            let published = records.indices.filter { status.active.contains(records[$0].identity) }
+            let response = HomeBonjourSnapshot(
+                state: state, published: published.count, error: issue ?? status.error,
+                services: records, publishedIndices: published,
+                limited: limited, legacy: legacy, refreshing: fetching)
             return (try? JSONEncoder().encode(response)) ?? Data()
         }
     }

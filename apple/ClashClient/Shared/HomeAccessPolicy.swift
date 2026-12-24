@@ -92,18 +92,28 @@ struct HomeAccessPolicy: Codable, Equatable, Sendable {
     }
     let profileID: String
     let pairing: HomeBonjourPairing?
+    // Kept beside this pairing, never in subscription YAML or the core's inbound grant.
+    private let publishedTypes: [String]?
+    var allowedTypes: Set<String> { publishedTypes.map(Set.init) ?? HomeBonjourTypes.airPlay }
     private let spec: Wire
     var selected: HomeAccessNode { .init(name: spec.node, server: spec.server, port: spec.port) }
     var sources: String { spec.sources.joined(separator: ", ") }
     var tcp: String { spec.tcp.map(String.init).joined(separator: ", ") }
     var udp: String { spec.udp.map(String.init).joined(separator: ", ") }
 
-    init(profileID: String, node: HomeAccessNode, sources: String, tcp: String, udp: String, pairing: HomeBonjourPairing? = nil) throws {
+    init(profileID: String, node: HomeAccessNode, sources: String, tcp: String, udp: String, pairing: HomeBonjourPairing? = nil, publishedTypes: [String]? = nil) throws {
         guard !profileID.isEmpty, node.valid else { throw Problem.node }
         let networks = try Self.tokens(sources).map(Self.network)
         guard (1...16).contains(networks.count) else { throw Problem.sources }
         let stream = try Self.ports(tcp), datagram = try Self.ports(udp)
         if let pairing, !pairing.allowed(by: networks) { throw Problem.pairing }
+        if let types = publishedTypes {
+            guard pairing != nil, types.count <= HomeBonjourTypes.supported.count,
+                  Set(types).isSubset(of: HomeBonjourTypes.supported) else { throw Problem.pairing }
+            self.publishedTypes = Set(types) == HomeBonjourTypes.airPlay ? nil : Set(types).sorted()
+        } else {
+            self.publishedTypes = nil
+        }
         self.pairing = pairing
         guard pairing != nil || !stream.isEmpty || !datagram.isEmpty else { throw Problem.empty }
         self.profileID = profileID
@@ -154,7 +164,7 @@ struct HomeAccessPolicy: Codable, Equatable, Sendable {
         guard let container, let data = try? Data(contentsOf: location(container)), data.count <= 16_384,
               let saved = try? JSONDecoder().decode(Self.self, from: data),
               let checked = try? Self(profileID: saved.profileID, node: saved.selected, sources: saved.sources,
-                                      tcp: saved.tcp, udp: saved.udp, pairing: saved.pairing), checked == saved else { return nil }
+                                      tcp: saved.tcp, udp: saved.udp, pairing: saved.pairing, publishedTypes: saved.publishedTypes), checked == saved else { return nil }
         return checked
     }
 

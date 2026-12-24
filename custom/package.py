@@ -13,9 +13,18 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / 'apple/ClashClient'
 PRODUCTS = ROOT / '.build/ios/Build/Products/Release-iphoneos'
 DIST = ROOT / '.build/export'
-OUT = DIST / 'Clash-1.0.21-6.ipa'
+OUT = DIST / 'Clash-1.0.21-7.ipa'
 BASE = yaml.safe_load((SRC / 'project.yml').read_text())['settings']['base']['CLASH_BUNDLE_BASE']
 GROUP = 'group.' + BASE
+BONJOUR_SERVICES = frozenset("""
+    _airplay._tcp _raop._tcp _smb._tcp _adisk._tcp _device-info._tcp
+    _ipp._tcp _ipps._tcp _printer._tcp _pdl-datastream._tcp _scanner._tcp _uscan._tcp _uscans._tcp
+    _http._tcp _https._tcp _webdav._tcp _webdavs._tcp _ssh._tcp _sftp-ssh._tcp _afpovertcp._tcp _rfb._tcp
+    _googlecast._tcp _spotify-connect._tcp _androidtvremote2._tcp _sonysmarthome._tcp _miot-central._tcp
+    _trim._tcp _trim_music._tcp _trim_media._tcp _nut._tcp _hap._tcp _companion-link._tcp
+    _mediaremotetv._tcp _homekit._tcp _mqtt._tcp _secure-mqtt._tcp _daap._tcp _touch-able._tcp _dacp._tcp
+    _hap._udp _matter._udp _matterc._udp _matterd._udp _meshcop._udp _coap._udp _coaps._udp
+""".split())
 EXTENSIONS = {
     'ClashiOSExtension.appex': ('extension', 'com.apple.networkextension.packet-tunnel', 'Extension/Extension.entitlements'),
     'ClashShareExtension.appex': ('share', 'com.apple.share-services', 'ShareExtension/ShareExtension.entitlements'),
@@ -52,9 +61,9 @@ def sign(bundle, temp, relative=None):
 def verify(bundle, expectedID, entitlements=None):
     data = info(bundle)
     assert data['CFBundleIdentifier'] == expectedID
-    # The prebuilt framework has its own target version. App and extensions ship as build 6.
+    # The prebuilt framework has its own target version. App and extensions ship as build 7.
     assert data['CFBundleShortVersionString'] == '1.0.21'
-    assert data['CFBundleVersion'] == ('1' if bundle.suffix == '.framework' else '6')
+    assert data['CFBundleVersion'] == ('1' if bundle.suffix == '.framework' else '7')
     assert data['CFBundleSupportedPlatforms'] == ['iPhoneOS']
     binary = bundle / data['CFBundleExecutable']
     assert call('lipo','-archs',binary).strip() == b'arm64'
@@ -74,8 +83,13 @@ def package():
         call('ditto','--norsrc','--noextattr','--noqtn',PRODUCTS / 'Clash.app',stage)
         assert {x.name for x in (stage / 'PlugIns').glob('*.appex')} == EXTENSIONS.keys()
         assert not list(stage.rglob('embedded.mobileprovision'))
-        assert info(stage)['ClashSourceRevision'] == '58383bd-loop.6'
-        assert set(info(stage)['NSBonjourServices']) == {'_airplay._tcp', '_raop._tcp'}
+        assert info(stage)['ClashSourceRevision'] == '58383bd-loop.7'
+        for bundle in (stage, stage / 'PlugIns/ClashiOSExtension.appex'):
+            metadata = info(bundle)
+            services = metadata['NSBonjourServices']
+            assert len(services) == len(BONJOUR_SERVICES) and set(services) == BONJOUR_SERVICES, bundle.name
+            assert metadata['NSLocalNetworkUsageDescription']
+        assert b'homeAccess.bonjourCatalog' in (stage / info(stage)['CFBundleExecutable']).read_bytes()
         assert not any(p.name in ('pairing.json', 'Clash-Home.json', 'server.key') for p in stage.rglob('*'))
         for framework in sorted(stage.rglob('*.framework')):
             sign(framework, work)
@@ -112,7 +126,7 @@ def package():
         print('Chinese labels:',*[strings[k] for k in ('Tunnel & Routes','VPN Addresses','Loopback Addresses')])
         digest=hashlib.sha256(archive.read_bytes()).hexdigest()
         archive.replace(OUT)
-        (DIST/'loop-6.sha256').write_text(digest+'  '+OUT.name+'\n')
+        (DIST/'loop-7.sha256').write_text(digest+'  '+OUT.name+'\n')
         print(OUT.name, OUT.stat().st_size, 'bytes, SHA256',digest)
 if __name__ == '__main__':
     package()

@@ -1,8 +1,18 @@
-# Clash iPhone 定制版 1.0.21（构建 6）
+# Clash iPhone 定制版 1.0.21（构建 7）
 
-本分支基于 [ProjectClash/Clash-Client](https://github.com/ProjectClash/Clash-Client/commit/58383bddf4ee3ff72976a70274bb4f575afe2423)。第 6 版新增 IPv6 路由选择，第 5 版修复了订阅中已有 OpenVPN 节点却显示列表为空的问题，并支持在多个家庭节点间切换。
+本分支基于 [ProjectClash/Clash-Client](https://github.com/ProjectClash/Clash-Client/commit/58383bddf4ee3ff72976a70274bb4f575afe2423)。第 7 版新增通用 Bonjour 浏览器，可在外网查看家庭网络中的服务，并按类型选择向本机 App 发布。保留 IPv6 路由切换、DNS 模式、SideStore 回环和多个 OpenVPN 家庭节点。
 
 [使用与故障排查](custom/README.md) · [编译与重签](custom/SDK.md) · [家庭中继部署](custom/relay/README.md) · [内核补丁](custom/core.patch)
+
+## 发现家庭 Bonjour 服务
+
+**发现方向为家庭网络 → iPhone。** 你可以在手机上查看家庭服务，并让其他本机 App 发现它们。家里的 NAS 无法借此反向发现外网中的 iPhone。
+
+1. 升级[家庭中继](custom/relay/README.md)并保留原有配对。打开「更多 → VPN → 家庭访问（OpenVPN）」，开启「家庭设备发现」。首次使用请先导入配对文件并保存。
+2. 点「浏览 Bonjour 服务」，按地址、名称、服务类型或端口查看和搜索。中继动态读取 DNS-SD 服务，未知类型也能在列表中显示。
+3. 进入「向本机 App 发布」，选择「所有兼容类型」、自选类型或仅在 Clash 中查看，返回后点「保存并应用」。默认只发布隔空播放与音频。
+
+最多列出 256 条同一家庭私网 IPv4 /24 内的记录。45 种常用类型可尝试在本机发布，同一时间最多 48 条。实际连接、投放和设备认证还需目标 App 和家庭路由支持。详见[使用说明](custom/README.md)。
 
 ## 选择是否代理 IPv6
 

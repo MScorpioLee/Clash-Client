@@ -23,21 +23,71 @@ class Validation(unittest.TestCase):
         raw = b'\x08a=;\x00"\xff.x\x03b=1'
         row = relay.record(SOURCE.home, "_raop._tcp", "客厅; AirPlay", "192.168.43.20", 5000, raw)
         self.assertEqual(base64.b64decode(row['txt']), raw)
-        self.assertEqual(json.loads(relay.encoded([row])), {"version": 1, "services": [row]})
+        self.assertEqual(json.loads(relay.encoded([row])), {"version": 1, "services": [row], "catalog": [], "truncated": False})
 
     def test_unusable_ads_are_not_forwarded(self):
-        for idx, wrong in [(0, "_ipp._tcp"), (1, "x\n"), (1, "猫" * 22), (1, ""),
+        for idx, wrong in [(0, "_ipp._invalid"), (1, "x\n"), (1, "猫" * 22), (1, ""),
                            (2, "10.0.0.1"), (2, "::1"), (2, "192.168.43.255"),
                            (2, "192.168.43.0"), (3, 0), (3, 65536),
-                           (4, b""), (4, b"\x02a"), (4, b"\x00"*2049)]:
+                           (4, b"\x02a"), (4, b"\x00"*2049)]:
             args = ["_airplay._tcp", "test", "192.168.43.42", 7000, b"\x00"]
             args[idx] = wrong
             with self.assertRaises(ValueError):
                 relay.record(SOURCE.home, *args)
-        with self.assertRaises(ValueError):
-            relay.encoded([{}] * 33)
-        with self.assertRaises(ValueError):
-            relay.encoded([dict(name="a" * 100000)])
+
+    def test_generic_services_and_empty_txt(self):
+        def make(kind, port=1234, txt=b""):
+            return relay.record(SOURCE.home, kind, "客厅", "192.168.43.20", port, txt)
+        for invalid in ("", "_meta", "name._tcp", "_no._udp.local.", "_services._dns-sd._udp",
+                        "__foo._tcp", "_x.._tcp", "_x\u0000._tcp", "_猫._udp", "_x._quic",
+                        "_a" + "0" * 62 + "._tcp"):
+            with self.assertRaises(ValueError):
+                make(invalid)
+        raw = b"\x04a=\xff\x00"
+        for kind in relay.PUBLISHABLE:
+            row = make(kind.upper(), txt=raw)
+            self.assertEqual(row["type"], kind)
+            self.assertEqual(base64.b64decode(row["txt"]), raw)
+            self.assertNotIn("txtOmitted", row)
+            empty = make(kind)
+            self.assertEqual(empty["txt"], "AA==")
+            self.assertNotIn("txtOmitted", empty)
+        for row in (make("_vendor_foo-bar._udp", txt=raw),
+                    make("_custom-service-type-with-no-known-decoder._tcp", txt=raw),
+                    make("_device-info._tcp", 0, raw), make("_ipp._tcp", txt=b"\x00"*2049)):
+            self.assertEqual(row["txt"], "AA==")
+            self.assertTrue(row["txtOmitted"])
+        rows = [make("_smb._tcp"), make("_airplay._tcp"), make("_raop._tcp"),
+                make("_meshcop._udp"), make("_trim_media._tcp"), make("_new._udp")]
+        data = json.loads(relay.encoded(rows))
+        self.assertEqual(data["services"], rows[1:3])
+        self.assertEqual(len(data["catalog"]), 4)
+        self.assertFalse(data["truncated"])
+        self.assertEqual(relay.counts(data), {r["type"]: 1 for r in rows})
+        self.assertNotIn("客厅", repr(relay.counts(data)))
+        self.assertEqual(relay.counts(dict(services=[])), dict.fromkeys(relay.LEGACY, 0))
+        self.assertTrue(json.loads(relay.encoded([], True))["truncated"])
+
+    def test_limits_keep_legacy_and_maximize_browsable_services(self):
+        def make(kind, name, binary=b"\x00"):
+            return relay.record(SOURCE.home, kind, name, "192.168.43.20", 1025, binary)
+        audio = [make("_airplay._tcp", str(i)) for i in range(36)]
+        others = [make("_smb._tcp", "server " + str(i)) for i in range(300)]
+        result = json.loads(relay.encoded(others + audio))
+        self.assertEqual(len(result["services"]), 32)
+        self.assertEqual(len(result["catalog"]), 224)
+        self.assertTrue(result["truncated"])
+        duplicate = [make("_ipp._tcp", name) for name in ("CAFÉ", "Cafe\u0301", "café")]
+        self.assertEqual(len(json.loads(relay.encoded(duplicate))["catalog"]), 1)
+        bloated = [make("_ipp._tcp", "打印机" + str(i), b"\xff" + b"A"*255 + b"\x00"*1792)
+                   for i in range(256)]
+        payload = relay.encoded(bloated)
+        self.assertLessEqual(len(payload), relay.MAX_JSON)
+        result = json.loads(payload)
+        self.assertTrue(result["truncated"])
+        self.assertEqual(len(result["catalog"]), 256)
+        self.assertTrue(any(r.get("txtOmitted") for r in result["catalog"]))
+        self.assertTrue(any(not r.get("txtOmitted") for r in result["catalog"]))
 
     def test_interface_and_private_address(self):
         self.assertEqual(SOURCE.home, ip.IPv4Network("192.168.43.0/24"))
@@ -79,13 +129,24 @@ class AvahiAdapter(unittest.TestCase):
         lib.avahi_client_new.return_value = 2
         lib.avahi_client_get_state.return_value = 2
 
+        def types(client, dev, family, domain, flags, callback, unused):
+            self.assertEqual((dev, family, domain), (7, -1, b"local"))
+            for kind in (b"_airplay._tcp", b"_smb._tcp", b"_SMB._TCP", b"_my_thing._udp",
+                         b"_services._dns-sd._udp", b"_x._quic", b"_device-info._tcp"):
+                callback(4, 7, 0, 0, kind, b"local", 0, None)
+            callback(4, 7, 1, 0, b"_trim_media._tcp", b"local.", 0, None)
+            callback(4, 7, 0, 0, b"_foreign._tcp", b"external", 0, None)
+            callback(4, 8, 0, 0, b"_other._tcp", b"local", 0, None)
+            return 4
+
         def browser(client, dev, family, kind, domain, flags, callback, unused):
-            self.assertEqual((dev, family, domain), (7, 0, b"local"))
+            self.assertEqual((dev, family, domain), (7, -1, b"local"))
             sessions[kind] = callback
             return 3
 
         def resolve(client, dev, family, name, kind, domain, af, flags, callback, unused):
-            pending.append((5 + len(pending), kind, name, callback))
+            self.assertEqual((dev, af), (7, 0))
+            pending.append((5 + len(pending), kind, name, family, callback))
             return pending[-1][0]
 
         def serialize(txt, ptr, length):
@@ -99,23 +160,42 @@ class AvahiAdapter(unittest.TestCase):
 
         def iterate(poll, milliseconds):
             for kind, callback in sessions.items():
-                callback(3, 7, 0, 0, b"Living room", kind, b"local", 0, None)
+                family = int(kind == b"_trim_media._tcp")
+                callback(3, 7, family, 0, b"Living room", kind, b"local", 0, None)
                 callback(3, 9, 0, 0, b"Other", kind, b"local", 0, None)
-            for ref, kind, name, callback in pending:
-                callback(ref, 7, 0, 0, name, kind, b"local", b"test.local", 1, 7000, 20, 0, None)
+                callback(3, 7, 0, 0, b"Bad domain", kind, b"external", 0, None)
+            sessions[b"_smb._tcp"](3, 7, 1, 0, b"Living room", b"_smb._tcp", b"local", 0, None)
+            sessions[b"_smb._tcp"](3, 7, 0, 0, b"bad\xff", b"_smb._tcp", b"local", 0, None)
+            for ref, kind, name, family, callback in pending:
+                txt = None if kind == b"_smb._tcp" else 20
+                port = 0 if kind == b"_device-info._tcp" else 7000
+                callback(ref, 7, family, 0, name, kind, b"local", b"test.local", 1, port, txt, 0, None)
             sessions[b"_raop._tcp"](3, 7, 0, 1, b"Living room", b"_raop._tcp", b"local", 0, None)
+            sessions[b"_smb._tcp"](3, 7, 0, 1, b"Living room", b"_smb._tcp", b"local", 0, None)
             return 0
 
+        lib.avahi_service_type_browser_new.side_effect = types
         lib.avahi_service_browser_new.side_effect = browser
         lib.avahi_service_resolver_new.side_effect = resolve
         lib.avahi_string_list_serialize.side_effect = serialize
         lib.avahi_address_snprint.side_effect = address
         lib.avahi_simple_poll_iterate.side_effect = iterate
         with patch("relay.ct.CDLL", return_value=lib), patch("relay.socket.if_nametoindex", return_value=7), \
-                patch("relay.time.monotonic", side_effect=[0, 0.1, 2]):
-            self.assertEqual(relay.browse(SOURCE), [relay.record(SOURCE.home, "_airplay._tcp", "Living room",
+                patch("relay.time.monotonic", side_effect=[0, 0.1, 3]):
+            data = json.loads(relay.encoded(*relay.browse(SOURCE)))
+        self.assertFalse(data["truncated"])
+        self.assertEqual(data["services"], [relay.record(SOURCE.home, "_airplay._tcp", "Living room",
                                                           "192.168.43.29", 7000, raw)])
-        self.assertEqual(len(pending), 2)
+        rows = {r["type"]: r for r in data["catalog"]}
+        self.assertEqual(set(rows), {"_smb._tcp", "_my_thing._udp", "_trim_media._tcp", "_device-info._tcp"})
+        self.assertEqual(rows["_smb._tcp"]["txt"], "AA==")
+        self.assertNotIn("txtOmitted", rows["_smb._tcp"])
+        self.assertEqual(rows["_device-info._tcp"]["port"], 0)
+        self.assertEqual(base64.b64decode(rows["_trim_media._tcp"]["txt"]), raw)
+        self.assertTrue(rows["_my_thing._udp"]["txtOmitted"])
+        self.assertEqual(len(pending), 8)
+        self.assertEqual(lib.avahi_service_browser_new.call_count, 6)
+        self.assertEqual(lib.avahi_service_resolver_free.call_count, 2)
         lib.avahi_client_free.assert_called_once()
         lib.avahi_simple_poll_free.assert_called_once()
 
@@ -170,7 +250,7 @@ class SecureTransport(unittest.TestCase):
                         self.assertFalse(scan.called)
                         status, body = request(authorization=token)
                         self.assertEqual(status, 200)
-                        self.assertEqual(json.loads(body), dict(version=1, services=[]))
+                        self.assertEqual(json.loads(body), dict(version=1, services=[], catalog=[], truncated=False))
                     with patch("relay.snapshot", side_effect=OSError()):
                         server.cache.until = 0
                         self.assertEqual(request(authorization=token)[0], 503)

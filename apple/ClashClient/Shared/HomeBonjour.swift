@@ -38,22 +38,61 @@ struct HomeBonjourPairing: Codable, Equatable, Sendable {
     }
 }
 
+/// Browsing is dynamic. Advertising is limited to the types declared in both plists.
+enum HomeBonjourTypes {
+    static let airPlay: Set<String> = ["_airplay._tcp", "_raop._tcp"]
+    static let supported: Set<String> = [
+        "_airplay._tcp", "_raop._tcp", "_smb._tcp", "_adisk._tcp",
+        "_device-info._tcp", "_ipp._tcp", "_ipps._tcp", "_printer._tcp",
+        "_pdl-datastream._tcp", "_scanner._tcp", "_uscan._tcp", "_uscans._tcp",
+        "_http._tcp", "_https._tcp", "_webdav._tcp", "_webdavs._tcp",
+        "_ssh._tcp", "_sftp-ssh._tcp", "_afpovertcp._tcp", "_rfb._tcp",
+        "_googlecast._tcp", "_spotify-connect._tcp", "_androidtvremote2._tcp", "_sonysmarthome._tcp",
+        "_miot-central._tcp", "_trim._tcp", "_trim_music._tcp", "_trim_media._tcp",
+        "_nut._tcp", "_hap._tcp", "_companion-link._tcp", "_mediaremotetv._tcp",
+        "_homekit._tcp", "_mqtt._tcp", "_secure-mqtt._tcp", "_daap._tcp",
+        "_touch-able._tcp", "_dacp._tcp", "_hap._udp", "_matter._udp",
+        "_matterc._udp", "_matterd._udp", "_meshcop._udp", "_coap._udp",
+        "_coaps._udp",
+    ]
+    static let limit = 256
+    static let publishLimit = 48
+
+    static func valid(_ type: String) -> Bool {
+        guard type.hasSuffix("._tcp") || type.hasSuffix("._udp") else { return false }
+        let label = type.utf8.dropLast(5)
+        func alphanumeric(_ byte: UInt8) -> Bool {
+            (97...122).contains(byte) || (48...57).contains(byte)
+        }
+        return (2...63).contains(label.count) && label.first == 95 &&
+            alphanumeric(label[label.index(after: label.startIndex)]) &&
+            label.dropFirst().allSatisfy { alphanumeric($0) || $0 == 95 || $0 == 45 }
+    }
+}
+
 struct HomeBonjourService: Codable, Hashable, Sendable {
     let type: String
     let name: String
     let address: String
     let port: Int
     let txt: String
+    var txtOmitted: Bool? = nil
 
-    // The UI never needs arbitrary receiver TXT metadata.
-    var summary: Self { .init(type: type, name: name, address: address, port: port, txt: "") }
+    var identity: String { type + "/" + name.lowercased() }
+    var canPublish: Bool { HomeBonjourTypes.supported.contains(type) && txtOmitted != true && port > 0 }
 
-    fileprivate func valid(on network: UInt32) -> Bool {
-        guard ["_airplay._tcp", "_raop._tcp"].contains(type),
+    // Do not send receiver TXT metadata to the UI.
+    var summary: Self {
+        .init(type: type, name: name, address: address, port: port, txt: "", txtOmitted: txtOmitted)
+    }
+
+    func valid(on network: UInt32) -> Bool {
+        guard HomeBonjourTypes.valid(type),
               (1...63).contains(name.utf8.count), name.rangeOfCharacter(from: .controlCharacters) == nil,
               let ip = HomeBonjourPairing.ipv4(address), (ip ^ network) >> 8 == 0,
-              (1...254).contains(ip & 255), (1...65535).contains(port),
-              let data = Data(base64Encoded: txt), (1...2048).contains(data.count) else { return false }
+              (1...254).contains(ip & 255), (0...65535).contains(port),
+              txt.utf8.count <= 2732, let data = Data(base64Encoded: txt),
+              (1...2048).contains(data.count) else { return false }
         var cursor = 0
         while cursor < data.count { cursor += 1 + Int(data[cursor]) }
         return cursor == data.count
@@ -63,16 +102,35 @@ struct HomeBonjourService: Codable, Hashable, Sendable {
 struct HomeBonjourResponse: Codable, Sendable {
     let version: Int
     let services: [HomeBonjourService]
+    // Old relays omit these fields. Old clients ignore them and see AirPlay only.
+    var catalog: [HomeBonjourService]? = nil
+    var truncated: Bool? = nil
 
-    static func validated(_ raw: String, for relay: HomeBonjourPairing) -> [HomeBonjourService]? {
+    static func decode(_ raw: String, for relay: HomeBonjourPairing) -> Self? {
         guard raw.utf8.count <= 96 * 1024, relay.valid, let ip = HomeBonjourPairing.ipv4(relay.address),
               let response = try? JSONDecoder().decode(Self.self, from: Data(raw.utf8)),
-              response.version == 1, response.services.count <= 32 else { return nil }
+              response.version == 1, response.services.count <= 32,
+              response.services.count + (response.catalog?.count ?? 0) <= HomeBonjourTypes.limit else { return nil }
         var keys = Set<String>()
         for service in response.services {
-            guard service.valid(on: ip), keys.insert(service.type + "/" + service.name.lowercased()).inserted else { return nil }
+            guard HomeBonjourTypes.airPlay.contains(service.type), service.canPublish,
+                  service.valid(on: ip), keys.insert(service.identity).inserted else { return nil }
         }
-        return response.services
+        for service in response.catalog ?? [] {
+            guard !HomeBonjourTypes.airPlay.contains(service.type),
+                  service.valid(on: ip), keys.insert(service.identity).inserted else { return nil }
+        }
+        return response
+    }
+
+    var combined: [HomeBonjourService] { services + (catalog ?? []) }
+
+    static func validated(_ raw: String, for relay: HomeBonjourPairing) -> [HomeBonjourService]? {
+        decode(raw, for: relay)?.combined
+    }
+
+    func toPublish(allowing types: Set<String>) -> [HomeBonjourService] {
+        combined.filter { $0.canPublish && types.contains($0.type) }
     }
 }
 
@@ -81,4 +139,8 @@ struct HomeBonjourSnapshot: Codable, Sendable {
     let published: Int
     let error: String?
     let services: [HomeBonjourService]
+    var publishedIndices: [Int]? = nil
+    var limited: Bool? = nil
+    var legacy: Bool? = nil
+    var refreshing: Bool? = nil
 }

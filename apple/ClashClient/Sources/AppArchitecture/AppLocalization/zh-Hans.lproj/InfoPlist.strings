@@ -1,2 +1,2 @@
 "NSCameraUsageDescription" = "扫描订阅二维码以导入配置。";
-"NSLocalNetworkUsageDescription" = "测试本地 DNS、共享代理，并在你开启家庭设备发现后查找隔空播放设备。";
+"NSLocalNetworkUsageDescription" = "测试本地 DNS、共享代理，并在你开启家庭设备发现后查找家庭网络中的 Bonjour 服务。";

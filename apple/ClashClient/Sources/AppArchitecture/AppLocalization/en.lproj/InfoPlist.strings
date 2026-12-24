@@ -1,2 +1,2 @@
 "NSCameraUsageDescription" = "Scan a subscription QR code to import a profile.";
-"NSLocalNetworkUsageDescription" = "Check local DNS, share the proxy, and discover home AirPlay devices when enabled.";
+"NSLocalNetworkUsageDescription" = "Check local DNS, share the proxy, and discover Bonjour services on your home network when enabled.";

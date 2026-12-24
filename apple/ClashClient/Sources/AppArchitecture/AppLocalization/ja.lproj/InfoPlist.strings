@@ -1,2 +1,2 @@
 "NSCameraUsageDescription" = "プロファイルを読み込むために、サブスクリプションのQRコードをスキャンします。";
-"NSLocalNetworkUsageDescription" = "ローカル DNS のテスト、プロキシの共有、および有効時に自宅の AirPlay デバイスを検出するために使用します。";
+"NSLocalNetworkUsageDescription" = "ローカル DNS のテスト、プロキシの共有、および有効時に自宅の Bonjour サービスを検出するために使用します。";

@@ -1,2 +1,2 @@
 "NSCameraUsageDescription" = "Камера используется для сканирования QR-кода подписки и импорта профиля.";
-"NSLocalNetworkUsageDescription" = "Проверка DNS, общий доступ к прокси и поиск домашних устройств AirPlay, если включено.";
+"NSLocalNetworkUsageDescription" = "Проверка DNS, общий доступ к прокси и поиск домашних служб Bonjour, если включено.";

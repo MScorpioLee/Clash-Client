@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""An on-demand, read-only AirPlay DNS-SD relay for the home VPN."""
+"""An on-demand, read-only Bonjour DNS-SD relay for the home VPN."""
 import argparse
 import base64
 import ctypes as ct
@@ -19,11 +19,27 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 
 STATE = Path("state")
 PORT = 18784
-KINDS = ("_airplay._tcp", "_raop._tcp")
-MAX_SERVICES = 32
+LEGACY = ("_airplay._tcp", "_raop._tcp")
+# Only carry original binary metadata for types the phone can publish. Other
+# advertisements are still browsable, without exporting arbitrary TXT secrets.
+PUBLISHABLE = frozenset("""
+_airplay._tcp _raop._tcp _smb._tcp _adisk._tcp _device-info._tcp
+_ipp._tcp _ipps._tcp _printer._tcp _pdl-datastream._tcp _scanner._tcp _uscan._tcp _uscans._tcp
+_http._tcp _https._tcp _webdav._tcp _webdavs._tcp _ssh._tcp _sftp-ssh._tcp _afpovertcp._tcp _rfb._tcp
+_googlecast._tcp _spotify-connect._tcp _androidtvremote2._tcp _sonysmarthome._tcp
+_miot-central._tcp _trim._tcp _trim_music._tcp _trim_media._tcp _nut._tcp
+_hap._tcp _companion-link._tcp _mediaremotetv._tcp _homekit._tcp _mqtt._tcp _secure-mqtt._tcp
+_daap._tcp _touch-able._tcp _dacp._tcp _hap._udp _matter._udp _matterc._udp _matterd._udp
+_meshcop._udp _coap._udp _coaps._udp
+""".split())
+TYPE = re.compile(r"_[a-z0-9][a-z0-9_-]{0,61}\._(?:tcp|udp)")
+MAX_LEGACY = 32
+MAX_SERVICES = 256
+MAX_TYPES = 256
 MAX_TXT = 2048
 MAX_JSON = 96 * 1024
 PRIVATE = tuple(map(ip.IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
@@ -46,21 +62,36 @@ class Source:
         return ip.IPv4Network(self.address + "/24", strict=False)
 
 
+def service_type(kind):
+    # DNS-SD types are case-insensitive. Some NAS implementations advertise
+    # non-IANA labels with underscores or more than 15 characters.
+    if not isinstance(kind, str) or not kind.isascii() or not TYPE.fullmatch(kind.lower()):
+        raise ValueError("invalid service type")
+    return kind.lower()
+
+
 def record(home, kind, name, address, port, txt):
-    """Accept only complete, local IPv4 service descriptions."""
+    """Accept only local IPv4 endpoints. Preserve presence-only port 0 in the catalog."""
+    kind = service_type(kind)
     address = ip.IPv4Address(address)
-    if (kind not in KINDS or not name or len(name.encode()) > 63
-            or any(ord(x) < 32 or ord(x) == 127 for x in name)
+    if (not name or len(name.encode()) > 63
+            or any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") for c in name)
             or address not in home or address in (home.network_address, home.broadcast_address)
-            or not 1 <= port <= 65535 or not 1 <= len(txt) <= MAX_TXT):
+            or not 0 <= port <= 65535 or (not port and kind in LEGACY)):
         raise ValueError("invalid service")
+    row = dict(type=kind, name=name, address=str(address), port=port)
+    if kind not in PUBLISHABLE or not port or txt is None or len(txt) > MAX_TXT:
+        if kind in LEGACY:
+            raise ValueError("invalid legacy TXT")
+        return dict(row, txt="AA==", txtOmitted=True)
+    # A DNS-SD service without TXT entries has one empty character-string.
+    txt = txt or b"\x00"
     offset = 0
     while offset < len(txt):
         offset += 1 + txt[offset]
     if offset != len(txt):
         raise ValueError("malformed TXT")
-    return dict(type=kind, name=name, address=str(address), port=port,
-                txt=base64.b64encode(txt).decode("ascii"))
+    return dict(row, txt=base64.b64encode(txt).decode("ascii"))
 
 
 def browse(source):
@@ -69,6 +100,7 @@ def browse(source):
     common = ct.CDLL("libavahi-common.so.3")
     avahi = ct.CDLL("libavahi-client.so.3")
     P, I, U, S, N = ct.c_void_p, ct.c_int, ct.c_uint, ct.c_char_p, ct.c_size_t
+    type_cb = ct.CFUNCTYPE(None, P, I, I, I, S, S, U, P)
     browser_cb = ct.CFUNCTYPE(None, P, I, I, I, S, S, S, U, P)
     resolver_cb = ct.CFUNCTYPE(None, P, I, I, I, S, S, S, S, P, ct.c_uint16, P, U, P)
 
@@ -86,21 +118,28 @@ def browse(source):
     new_client = bind(avahi, "client_new", P, P, I, P, P, P)
     client_state = bind(avahi, "client_get_state", I, P)
     free_client = bind(avahi, "client_free", None, P)
+    new_types = bind(avahi, "service_type_browser_new", P, P, I, I, S, I, type_cb, P)
     new_browser = bind(avahi, "service_browser_new", P, P, I, I, S, S, I, browser_cb, P)
     new_resolver = bind(avahi, "service_resolver_new", P, P, I, I, S, S, S, I, I, resolver_cb, P)
     free_resolver = bind(avahi, "service_resolver_free", I, P)
     interface = socket.if_nametoindex(source.interface)
-    ipv4, client_failure = 0, 100
+    any_proto, ipv4, ipv6, client_failure = -1, 0, 1, 100
     new, remove, failure, resolved = 0, 1, 4, 0
-    rows, resolvers = {}, {}
-    failed = False
+    rows, resolvers, browsers = {}, {}, set()
+    failed = truncated = False
+
+    def local(dev, proto, domain):
+        return (dev == interface and proto in (ipv4, ipv6)
+                and domain and domain.lower() in (b"local", b"local."))
 
     @resolver_cb
     def on_resolution(ref, dev, proto, event, name, kind, domain, host, addr, port, txt, flags, data):
         nonlocal failed
         try:
-            key = (kind, name)
-            if dev != interface or proto != ipv4 or resolvers.get(key) != ref:
+            if not (local(dev, proto, domain) and kind and name):
+                return
+            key = (proto, kind.lower(), name)
+            if resolvers.get(key) != ref:
                 return
             rows.pop(key, None)
             if event != resolved or not addr:
@@ -108,42 +147,81 @@ def browse(source):
             buf = ct.create_string_buffer(48)
             if not address_text(buf, len(buf), addr):
                 return
-            size = serialize(txt, None, 0)
-            if not 1 <= size <= MAX_TXT:
-                return
-            raw = ct.create_string_buffer(size)
-            if serialize(txt, raw, size) != size:
-                return
-            rows[key] = record(source.home, kind.decode("ascii"), name.decode("utf-8"),
-                               buf.value.decode("ascii"), port, raw.raw)
+            label = service_type(kind.decode("ascii"))
+            binary = None
+            if label in PUBLISHABLE and port:
+                size = serialize(txt, None, 0) if txt else 0
+                if size == 0:
+                    binary = b"\x00"
+                elif size <= MAX_TXT:
+                    raw = ct.create_string_buffer(size)
+                    if serialize(txt, raw, size) != size:
+                        return
+                    binary = raw.raw
+            rows[key] = record(source.home, label, name.decode("utf-8"),
+                               buf.value.decode("ascii"), port, binary)
         except ValueError:
-            # Ignore malformed or non-LAN advertisements.
+            # Ignore only the malformed or non-LAN advertisement.
             return
         except Exception:
             failed = True
 
     @browser_cb
     def on_service(ref, dev, proto, event, name, kind, domain, flags, data):
-        nonlocal failed
+        nonlocal failed, truncated
         try:
             if event == failure:
-                failed = True
+                truncated = True
                 return
-            if (event not in (new, remove) or dev != interface or proto != ipv4
-                    or not name or not domain or domain.lower().rstrip(b".") != b"local"):
+            if (event not in (new, remove) or not local(dev, proto, domain)
+                    or not name or len(name) > 63 or not kind
+                    or service_type(kind.decode("ascii")) not in browsers):
                 return
-            key = (kind, name)
+            # Track both transports independently. Removing a duplicate on one
+            # multicast transport must not withdraw a still-live endpoint.
+            key = (proto, kind.lower(), name)
             if event == remove:
                 rows.pop(key, None)
                 if key in resolvers:
                     free_resolver(resolvers.pop(key))
-            elif key not in resolvers and len(resolvers) < MAX_SERVICES:
+            elif key not in resolvers:
+                if len(resolvers) >= 2 * MAX_SERVICES:
+                    truncated = True
+                    return
+                # Listen on IPv4 and IPv6, but only resolve A records reachable
+                # through the IPv4-only home session.
                 handle = new_resolver(client, dev, proto, name, kind, domain, ipv4,
                                       0, on_resolution, None)
                 if handle:
                     resolvers[key] = handle
                 else:
-                    failed = True
+                    truncated = True
+        except ValueError:
+            return
+        except Exception:
+            failed = True
+
+    def subscribe(kind):
+        nonlocal truncated
+        if kind in browsers:
+            return
+        if len(browsers) >= MAX_TYPES:
+            truncated = True
+            return
+        browsers.add(kind)
+        if not new_browser(client, interface, any_proto, kind.encode(), b"local", 0, on_service, None):
+            truncated = True
+
+    @type_cb
+    def on_type(ref, dev, proto, event, kind, domain, flags, data):
+        nonlocal failed
+        try:
+            if event == failure:
+                failed = True
+            elif event == new and local(dev, proto, domain) and kind:
+                subscribe(service_type(kind.decode("ascii")))
+        except ValueError:
+            return
         except Exception:
             failed = True
 
@@ -155,28 +233,74 @@ def browse(source):
         client = new_client(poll_api(poll), 0, None, None, None)
         if not client:
             raise RuntimeError("Avahi client unavailable")
-        for kind in KINDS:
-            if not new_browser(client, interface, ipv4, kind.encode(), b"local", 0, on_service, None):
-                raise RuntimeError("Avahi browse unavailable")
-        stop = time.monotonic() + 1.8
+        for kind in LEGACY:
+            subscribe(kind)
+        if not new_types(client, interface, any_proto, b"local", 0, on_type, None):
+            raise RuntimeError("Avahi type browser unavailable")
+        stop = time.monotonic() + 2.2
         while time.monotonic() < stop:
             if iterate(poll, 100) or failed or client_state(client) == client_failure:
                 raise RuntimeError("Avahi browse failed")
-        return [rows[k] for k in sorted(rows)]
+        return [rows[k] for k in sorted(rows)], truncated
     finally:
         if client:
             free_client(client)  # also frees its browsers and resolvers
         free_poll(poll)
 
 
-def encoded(rows):
-    if len(rows) > MAX_SERVICES:
-        raise ValueError("service count")
-    payload = json.dumps(dict(version=1, services=rows), separators=(",", ":"),
-                         ensure_ascii=False).encode("utf-8")
+def encoded(rows, truncated=False):
+    """Keep the original services array safe for v1 AirPlay-only clients."""
+    def size(value):
+        return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+
+    legacy, catalog = [], []
+    result = dict(version=1, services=legacy, catalog=catalog, truncated=False)
+    remaining = MAX_JSON - size(result)
+    seen, pending_txt = set(), []
+    # Preserve legacy services first. For all other types reserve space for the
+    # name and endpoint of each service before adding optional binary TXT.
+    for row in sorted(rows, key=lambda r: (r["type"] not in LEGACY, r["type"], r["name"].lower())):
+        kind = row["type"]
+        key = (kind, unicodedata.normalize("NFC", row["name"].lower()))
+        if key in seen:
+            continue
+        seen.add(key)
+        is_legacy = kind in LEGACY
+        if len(legacy) + len(catalog) >= MAX_SERVICES or (is_legacy and len(legacy) >= MAX_LEGACY):
+            truncated = True
+            continue
+        target = legacy if is_legacy else catalog
+        minimal = dict(row, txt="AA==", txtOmitted=True) if not is_legacy and not row.get("txtOmitted") else row
+        if size(minimal) >= size(row):
+            minimal = row
+        cost = size(minimal) + int(bool(target))
+        if cost > remaining:
+            truncated = True
+            continue
+        remaining -= cost
+        if minimal is not row:
+            pending_txt.append((len(catalog), row))
+        target.append(minimal)
+    for index, row in pending_txt:
+        extra = size(row) - size(catalog[index])
+        if extra <= remaining:
+            catalog[index] = row
+            remaining -= extra
+        else:
+            truncated = True
+    result["truncated"] = truncated
+    payload = json.dumps(result, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     if len(payload) > MAX_JSON:
         raise ValueError("response length")
     return payload
+
+
+def counts(data):
+    result = dict.fromkeys(LEGACY, 0)
+    for row in data["services"] + data.get("catalog", []):
+        kind = service_type(row["type"])
+        result[kind] = result.get(kind, 0) + 1
+    return result
 
 
 def snapshot(source):
@@ -395,10 +519,10 @@ def main():
     if args.command in ("_snapshot", "check", "init"):
         source = Source(args.address, args.interface)
     if args.command == "_snapshot":
-        sys.stdout.buffer.write(encoded(browse(source)))
+        sys.stdout.buffer.write(encoded(*browse(source)))
     elif args.command in ("check", "probe"):
-        rows = json.loads(snapshot(source) if args.command == "check" else probe())["services"]
-        print("OK", {k: sum(s["type"] == k for s in rows) for k in KINDS})
+        data = json.loads(snapshot(source) if args.command == "check" else probe())
+        print("OK", counts(data), "truncated", bool(data.get("truncated")))
     elif args.command == "init":
         init(source, args.allow, args.port)
     else:
