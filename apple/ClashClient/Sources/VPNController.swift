@@ -2536,7 +2536,7 @@ final class VPNController: ObservableObject {
         }
         do {
             try checkStartIntent()
-            let ipStack = IPStackSettings()
+            let ipStack = IPStackSettings.deviceDefault
             let configurationNotice = try await stageConfig(settings: ipStack)
             mark("stage-config-done")
              
@@ -3112,7 +3112,7 @@ final class VPNController: ObservableObject {
     private func configuredProtocol(from manager: NETunnelProviderManager, ipStack: IPStackSettings? = nil) throws -> NETunnelProviderProtocol {
         let tunnelProtocol = (manager.protocolConfiguration?.copy() as? NETunnelProviderProtocol)
             ?? NETunnelProviderProtocol()
-        let snapshot = ipStack ?? IPStackSettings()
+        let snapshot = ipStack ?? IPStackSettings.deviceDefault
         tunnelProtocol.providerConfiguration = try snapshot.applying(to: tunnelProtocol.providerConfiguration)
         tunnelProtocol.providerBundleIdentifier = extensionBundleID
         tunnelProtocol.serverAddress = Self.vpnProfileDescription
@@ -3198,7 +3198,7 @@ final class VPNController: ObservableObject {
     }
 
     private func refreshConfigurationRoutingIntent() async throws {
-        let ipStack = IPStackSettings()
+        let ipStack = IPStackSettings.deviceDefault
         if let container = ClashAppIdentifiers.appGroupContainer {
             do {
                 let intent = try await Task.detached {

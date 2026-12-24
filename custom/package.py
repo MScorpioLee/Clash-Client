@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / 'apple/ClashClient'
 PRODUCTS = ROOT / '.build/ios/Build/Products/Release-iphoneos'
 DIST = ROOT / '.build/export'
-OUT = DIST / 'Clash-1.0.21-4.ipa'
+OUT = DIST / 'Clash-1.0.21-6.ipa'
 BASE = yaml.safe_load((SRC / 'project.yml').read_text())['settings']['base']['CLASH_BUNDLE_BASE']
 GROUP = 'group.' + BASE
 EXTENSIONS = {
@@ -52,9 +52,9 @@ def sign(bundle, temp, relative=None):
 def verify(bundle, expectedID, entitlements=None):
     data = info(bundle)
     assert data['CFBundleIdentifier'] == expectedID
-    # The prebuilt framework has its own target version. App and extensions ship as build 4.
+    # The prebuilt framework has its own target version. App and extensions ship as build 6.
     assert data['CFBundleShortVersionString'] == '1.0.21'
-    assert data['CFBundleVersion'] == ('1' if bundle.suffix == '.framework' else '4')
+    assert data['CFBundleVersion'] == ('1' if bundle.suffix == '.framework' else '6')
     assert data['CFBundleSupportedPlatforms'] == ['iPhoneOS']
     binary = bundle / data['CFBundleExecutable']
     assert call('lipo','-archs',binary).strip() == b'arm64'
@@ -74,7 +74,7 @@ def package():
         call('ditto','--norsrc','--noextattr','--noqtn',PRODUCTS / 'Clash.app',stage)
         assert {x.name for x in (stage / 'PlugIns').glob('*.appex')} == EXTENSIONS.keys()
         assert not list(stage.rglob('embedded.mobileprovision'))
-        assert info(stage)['ClashSourceRevision'] == '58383bd-loop.4'
+        assert info(stage)['ClashSourceRevision'] == '58383bd-loop.6'
         assert set(info(stage)['NSBonjourServices']) == {'_airplay._tcp', '_raop._tcp'}
         assert not any(p.name in ('pairing.json', 'Clash-Home.json', 'server.key') for p in stage.rglob('*'))
         for framework in sorted(stage.rglob('*.framework')):
@@ -112,7 +112,7 @@ def package():
         print('Chinese labels:',*[strings[k] for k in ('Tunnel & Routes','VPN Addresses','Loopback Addresses')])
         digest=hashlib.sha256(archive.read_bytes()).hexdigest()
         archive.replace(OUT)
-        (DIST/'loop-4.sha256').write_text(digest+'  '+OUT.name+'\n')
+        (DIST/'loop-6.sha256').write_text(digest+'  '+OUT.name+'\n')
         print(OUT.name, OUT.stat().st_size, 'bytes, SHA256',digest)
 if __name__ == '__main__':
     package()

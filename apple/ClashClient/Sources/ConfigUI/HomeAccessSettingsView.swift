@@ -1,5 +1,6 @@
 #if os(iOS)
 import AVKit
+import Clash
 import Darwin
 import UniformTypeIdentifiers
 import NetworkExtension
@@ -10,6 +11,8 @@ import SwiftUI
 struct HomeAccessSettingsView: View {
     @ObservedObject var vpn: VPNController
     @State private var profileID = ""
+    @State private var nodeMessage: String?
+    @State private var revision = ""
     @State private var nodes: [HomeAccessNode] = []
     @State private var selected: HomeAccessNode?
     @State private var enabled = false
@@ -50,38 +53,30 @@ struct HomeAccessSettingsView: View {
                         Text(ip).monospacedDigit().textSelection(.enabled)
                     }
                 }
-                Toggle("启用家庭访问", isOn: $enabled)
-                    .disabled(loading || saving || nodes.isEmpty)
-                    .onChange(of: enabled) { on in
-                        if !on, saved != nil, !saving {
-                            Task { await save(disable: true) }
-                        }
+                if let saved, saved.profileID == profileID, nodes.contains(saved.selected) {
+                    HStack {
+                        Text("已授权节点")
+                        Spacer()
+                        Text(verbatim: saved.selected.name).foregroundStyle(.secondary)
                     }
-            } footer: {
-                Text("选择家庭节点后，可单独开启设备发现或指定本机服务端口。点「保存并应用」生效，关闭家庭访问即撤销授权。")
+                }
             }
 
-            if loading {
-                ProgressView("正在读取当前配置")
-            } else if nodes.isEmpty {
-                Text("当前配置里没有可选的 OpenVPN 节点。请先在配置中添加并应用家庭节点。")
-                    .foregroundStyle(.secondary)
-            } else if enabled {
-                Section {
-                    Picker("家庭节点", selection: $selected) {
-                        Text("请选择").tag(nil as HomeAccessNode?)
-                        ForEach(nodes, id: \.self) { node in
-                            Text(node.name).tag(Optional(node))
-                        }
-                    }
-                    .disabled(saving)
-                    if let selected {
-                        Text("\(selected.server) · \(selected.port)").foregroundStyle(.secondary)
-                    }
-                } footer: {
-                    Text("授权仅保存在本机。切换配置或节点地址变更后，新配置和新地址需要重新授权。")
-                }
+            nodeSection
 
+            Section {
+                Toggle("启用家庭访问", isOn: Binding(get: { enabled }, set: { on in
+                    enabled = on
+                    if !on, saved != nil, !saving {
+                        Task { await save(disable: true) }
+                    }
+                }))
+                .disabled(loading || saving || nodes.isEmpty)
+            } footer: {
+                Text("选择节点后，可开启设备发现或指定本机服务端口。保存后生效，关闭会撤销本机授权。")
+            }
+
+            if !loading && !nodes.isEmpty && enabled {
                 discoverySection
 
                 Section {
@@ -142,6 +137,50 @@ struct HomeAccessSettingsView: View {
                 catch { return }
             }
         }
+    }
+
+    private var nodeSection: some View {
+        Section {
+            if loading {
+                ProgressView("正在读取当前配置")
+            } else if nodes.isEmpty {
+                Text(nodeMessage ?? "已应用的配置中没有本地 OpenVPN 节点。请在「配置」中选中并应用含家庭节点的配置。")
+                    .foregroundStyle(.secondary)
+                Button("重新读取节点") { Task { await load() } }
+                    .disabled(saving)
+            } else {
+                ForEach(nodes, id: \.self) { node in
+                    Button {
+                        selected = node
+                        feedback = ""
+                    } label: {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(verbatim: node.name).foregroundStyle(.primary)
+                                Text(verbatim: "\(node.server) · \(node.port)")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if selected == node {
+                                Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        .frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected == node ? .isSelected : [])
+                    .disabled(saving)
+                }
+            }
+        } header: {
+            Text(nodes.isEmpty ? "家庭节点" : "家庭节点（\(nodes.count)）")
+        } footer: {
+            if nodes.count > 1 {
+                Text("一次只使用一个节点。切换并保存后，原节点的家庭访问授权会被替换。")
+            }
+        }
+        .accessibilityIdentifier("homeAccess.nodes")
     }
 
     private var discoverySection: some View {
@@ -293,20 +332,59 @@ struct HomeAccessSettingsView: View {
         }
     }
 
-    private func currentNodes() async -> (profileID: String, nodes: [HomeAccessNode]) {
+    private struct NodeList: Sendable {
+        var profileID = ""
+        var revision = ""
+        var nodes: [HomeAccessNode] = []
+        var problem: String?
+    }
+
+    private func currentNodes() async -> NodeList {
         let group = ClashAppIdentifiers.appGroupContainer
-        return await Task.detached(priority: .userInitiated) { () -> (String, [HomeAccessNode]) in
-            guard let group, let stored = try? ConfigResourceStore(containerURL: group).loadCurrent(),
-                  let text = stored.text, let root = ConfigTransforms.parsedRoot(forYAML: text)?.root
-            else { return ("", []) }
-            return (stored.profileID, HomeAccessNode.candidates(in: root))
+        return await Task.detached(priority: .userInitiated) { () -> NodeList in
+            guard let group else { return NodeList(problem: "无法读取共享配置，请检查应用与 VPN 扩展的共享组权限。") }
+            do {
+                let stored = try ConfigResourceStore(containerURL: group).loadCurrent()
+                guard let text = stored.text else { throw HomeAccessNode.ReadFailure.invalidCatalog }
+                let items: [HomeAccessNode]
+                if ConfigTransforms.mentions(text, ConfigTransforms.nodeLibraryKey) {
+                    // Publication can compact all local proxies into a separate library.
+                    // The same offline catalog used by the Nodes screen covers both forms.
+                    items = try AppCoreSetup.withConfiguration(container: group) {
+                        var error: NSError?
+                        guard let catalog = AppCore.openNodeCatalog(text, "{}", "{}", &error) else {
+                            throw HomeAccessNode.ReadFailure.invalidCatalog
+                        }
+                        defer { catalog.close() }
+                        return try HomeAccessNode.catalogCandidates(
+                            page: { catalog.proxiesPageJSON($0, limit: 256) },
+                            details: { AppCore.nodeConfigJSON(catalog, provider: "", name: $0) }
+                        )
+                    }
+                } else {
+                    guard let root = ConfigTransforms.parsedRoot(forYAML: text)?.root else {
+                        throw HomeAccessNode.ReadFailure.invalidCatalog
+                    }
+                    items = HomeAccessNode.candidates(in: root)
+                }
+                return NodeList(profileID: stored.profileID, revision: stored.revision, nodes: items)
+            } catch ConfigResourceStoreError.noValidConfiguration {
+                return NodeList(problem: "还没有可用的配置。请在「配置」中选中并应用含家庭节点的配置。")
+            } catch {
+                return NodeList(problem: "无法读取当前节点库。请重新应用配置，再点「重新读取节点」。")
+            }
         }.value
     }
 
     private func load() async {
+        loading = true
         let current = await currentNodes()
         guard !Task.isCancelled else { return }
-        (profileID, nodes) = current
+        profileID = current.profileID
+        revision = current.revision
+        nodes = current.nodes
+        nodeMessage = current.problem
+        selected = nodes.count == 1 ? nodes.first : nil
         saved = HomeAccessPolicy.load(in: ClashAppIdentifiers.appGroupContainer)
         if let saved, saved.profileID == profileID, nodes.contains(saved.selected) {
             enabled = true
@@ -344,12 +422,13 @@ struct HomeAccessSettingsView: View {
                 }
                 grant = try HomeAccessPolicy(profileID: profileID, node: selected, sources: sources, tcp: tcp, udp: udp, pairing: discovery ? pairing : nil)
                 let current = await currentNodes()
-                guard current.profileID == profileID, current.nodes.contains(selected) else {
+                guard current.profileID == profileID, current.revision == revision, current.nodes.contains(selected) else {
                     feedback = "当前配置或家庭节点已变更，未保存。请返回并重新打开家庭访问。"
                     return
                 }
             }
             try HomeAccessPolicy.save(grant, in: ClashAppIdentifiers.appGroupContainer)
+            if saved?.selected != grant?.selected { snapshot = nil; status = nil }
             saved = grant
             enabled = !disable
             pairingHint = ""

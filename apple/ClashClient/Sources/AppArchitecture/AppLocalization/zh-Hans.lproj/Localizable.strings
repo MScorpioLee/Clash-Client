@@ -1424,7 +1424,7 @@
 "Endpoints" = "端点";
 "Energy %@" = "能耗 %@";
 "Enforce Routes" = "强制路由";
-"Enforce Routes and Include All Networks" = "强制路由与包括所有网络";
+"Enforce Routes and Include All Networks" = "DNS 模式、家庭访问与路由";
 "English" = "English";
 "Enter IP addresses, or one domain name on its own." = "填 IP 地址，或者单独填一个域名。";
 "Enter TLS, HTTP, or QUIC. With anything else, the profile can’t connect." = "只能填 TLS、HTTP 或 QUIC，填别的这份配置就连不上。";

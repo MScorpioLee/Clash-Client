@@ -49,6 +49,16 @@ enum TUNIPv6Mode: String, CaseIterable, Identifiable, Sendable {
 
 struct IPStackSettings: Equatable, Sendable {
     static let defaultsKey = "vpn.ipStack.settings"
+
+    static var deviceDefault: Self {
+#if os(iOS)
+        let mode = LocalIPv6Mode.selected(in: UserDefaults(suiteName: ClashAppIdentifiers.defaultsSuite))
+        return Self(queryMode: IPQueryMode(rawValue: mode.query) ?? .followConfiguration,
+                    tunIPv6Mode: TUNIPv6Mode(rawValue: mode.tun) ?? .followConfiguration)
+#else
+        return Self()
+#endif
+    }
      
      
     var queryMode: IPQueryMode = .followConfiguration

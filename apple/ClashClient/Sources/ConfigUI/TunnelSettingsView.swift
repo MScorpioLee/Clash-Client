@@ -29,6 +29,10 @@ import SwiftUI
  
 struct TunnelSettingsView: View {
     @ObservedObject var vpn: VPNController
+#if os(iOS)
+    @AppStorage(LocalIPv6Mode.key, store: UserDefaults(suiteName: ClashAppIdentifiers.defaultsSuite))
+    private var ipv6Mode: LocalIPv6Mode = .follow
+#endif
      
      
      
@@ -50,7 +54,7 @@ struct TunnelSettingsView: View {
     var body: some View {
         ClashMacSettingsFormContainer {
 #if os(iOS)
-            LocalDNSModeSection()
+            LocalDNSModeSection(ipv6: $ipv6Mode, includeAllNetworks: applying.draft.includeAllNetworks)
 
             Section {
                 NavigationLink {
@@ -79,6 +83,9 @@ struct TunnelSettingsView: View {
                 Toggle("Include All Networks", isOn: binding(\.includeAllNetworks))
                     .tunnelSwitchWaiting(applying, \.includeAllNetworks)
                     .accessibilityIdentifier("tunnel.includeAllNetworks")
+#if os(iOS)
+                    .disabled(ipv6Mode == .direct && !applying.draft.includeAllNetworks)
+#endif
             } header: {
                 Text("Include All Networks")
             } footer: {

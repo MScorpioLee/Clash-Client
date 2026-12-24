@@ -11,7 +11,9 @@ swiftcheck() {
     "$temp/$test"
 }
 swiftcheck LocalDNSModeChecks "$client/Shared/LocalDNSMode.swift"
-for test in HomeAccessChecks DiscoveryChecks; do
+swiftcheck LocalIPv6ModeChecks "$client/Shared/LocalDNSMode.swift" "$client/Shared/LocalIPv6Mode.swift" \
+    "$client/Extension/PacketTunnelIPStackSettings.swift" "$client/Sources/ConfigUI/IPStackSettings.swift"
+for test in HomeAccessChecks DiscoveryChecks HomeCatalogChecks; do
     swiftcheck "$test" "$client/Shared/HomeBonjour.swift" "$client/Shared/HomeAccessPolicy.swift"
 done
 swiftcheck HomeBonjourPublisherChecks "$client/Shared/HomeBonjour.swift" "$client/Extension/HomeBonjourPublisher.swift"

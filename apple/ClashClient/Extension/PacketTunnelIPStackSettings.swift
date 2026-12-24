@@ -67,6 +67,11 @@ struct PacketTunnelIPStackSettings: Equatable, Sendable {
             throw InvalidSnapshot.malformed
         }
         return Self(queryMode: queryMode, tunIPv6Mode: tunIPv6Mode)
+#elseif os(iOS)
+        // Read once on connect, including launches from Settings and On Demand.
+        let mode = LocalIPv6Mode.selected(in: UserDefaults(suiteName: ClashAppIdentifiers.defaultsSuite))
+        return Self(queryMode: QueryMode(rawValue: mode.query) ?? .followConfiguration,
+                    tunIPv6Mode: TunIPv6Mode(rawValue: mode.tun) ?? .followConfiguration)
 #else
          
          

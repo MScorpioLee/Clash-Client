@@ -6,17 +6,54 @@ struct HomeAccessNode: Codable, Hashable, Sendable {
     let server: String
     let port: Int
 
+    private static func candidate(_ row: [String: Any]) -> Self? {
+        guard (row["type"] as? String)?.lowercased() == "openvpn",
+              let name = row["name"] as? String, let server = row["server"] as? String,
+              let value = row["port"], let port = Int(String(describing: value)) else { return nil }
+        let node = Self(name: name, server: server, port: port)
+        return node.valid ? node : nil
+    }
+
     static func candidates(in root: [String: Any]) -> [Self] {
         let proxies = root["proxies"] as? [[String: Any]] ?? []
-        let rows: [Self] = proxies.compactMap { row in
-            guard (row["type"] as? String)?.lowercased() == "openvpn",
-                  let name = row["name"] as? String, let server = row["server"] as? String,
-                  let value = row["port"], let port = Int(String(describing: value)) else { return nil }
-            let node = Self(name: name, server: server, port: port)
-            return node.valid ? node : nil
+        let names = Dictionary(grouping: proxies.compactMap { $0["name"] as? String }, by: { $0 })
+        return proxies.compactMap(candidate).filter { names[$0.name]?.count == 1 }
+    }
+
+    private struct CatalogPage: Decodable {
+        struct Proxy: Decodable { let type: String? }
+        let proxies: [String: Proxy]
+        let next: String?
+    }
+
+    enum ReadFailure: Error { case invalidCatalog }
+
+    /// Read the published proxy table, including nodes moved out of YAML into the library.
+    /// Resolve only matching local nodes. Never copy full node mappings into the UI or a grant.
+    static func catalogCandidates(page: (String) throws -> String,
+                                  details: (String) throws -> String) throws -> [Self] {
+        var after = ""
+        var seen = Set<String>()
+        var names = Set<String>()
+        let decoder = JSONDecoder()
+        repeat {
+            try Task.checkCancellation()
+            guard seen.insert(after).inserted else { throw ReadFailure.invalidCatalog }
+            let result = try decoder.decode(CatalogPage.self, from: Data(try page(after).utf8))
+            for (name, row) in result.proxies where row.type?.lowercased() == "openvpn" {
+                guard names.insert(name).inserted else { throw ReadFailure.invalidCatalog }
+            }
+            after = result.next ?? ""
+        } while !after.isEmpty
+        return try names.sorted { $0.localizedStandardCompare($1) == .orderedAscending }.map { name in
+            try Task.checkCancellation()
+            let data = Data(try details(name).utf8)
+            guard let reply = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  reply["found"] as? Bool == true, reply["provider"] as? String == "",
+                  let config = reply["config"] as? [String: Any], let node = candidate(config),
+                  node.name == name else { throw ReadFailure.invalidCatalog }
+            return node
         }
-        let names = Dictionary(grouping: rows, by: { $0.name })
-        return rows.filter { names[$0.name]?.count == 1 }
     }
 
     var valid: Bool {

@@ -1,10 +1,35 @@
-## iPhone 定制版 1.0.21 (4)
+# Clash iPhone 定制版 1.0.21（构建 6）
 
-本分支为非官方 iOS 定制版。支持本地回环、DNS 模式切换、OpenVPN 家庭访问和 AirPlay 设备发现。
+本分支基于 [ProjectClash/Clash-Client](https://github.com/ProjectClash/Clash-Client/commit/58383bddf4ee3ff72976a70274bb4f575afe2423)。第 6 版新增 IPv6 路由选择，第 5 版修复了订阅中已有 OpenVPN 节点却显示列表为空的问题，并支持在多个家庭节点间切换。
 
-[使用与配对](custom/README.md) · [编译与重签](custom/SDK.md) · [家庭中继](custom/relay/README.md) · [内核补丁](custom/core.patch)
+[使用与故障排查](custom/README.md) · [编译与重签](custom/SDK.md) · [家庭中继部署](custom/relay/README.md) · [内核补丁](custom/core.patch)
 
-以下为上游项目说明。
+## 选择是否代理 IPv6
+
+打开 **更多 → VPN → IPv6 代理**，选择后断开并重新连接 VPN。IPv6 和 DNS 选项保存在本机，适用于所有配置，刷新订阅后仍然保留。
+
+| 选项 | IPv6 流量怎么走 | DNS 模式 |
+| --- | --- | --- |
+| 跟随配置（默认） | 由当前配置决定是否启用 IPv6 | 保留本机选择 |
+| 系统直连 | 所有应用的原生 IPv6 流量绕过 Clash，IPv4 继续按原规则分流 | 临时使用 Redir-Host，切换到其他选项后恢复原选择 |
+| Clash 接管 | IPv6 进入隧道，按规则选择代理或直连 | 保留本机选择 |
+
+**使用系统直连时，网站可能看到你的真实公网 IPv6 地址。** 如果需要让 IPv6 也遵循 Clash 的分流规则，请选「Clash 接管」。启用「包括所有网络」时无法同时使用「系统直连」。
+
+### YakPhone 注册示例
+
+在支持公网 IPv6 的网络上，若关闭 Clash 能注册、开启后失败，可选「系统直连」，重连 VPN，再从后台划掉并重新打开 YakPhone。本次 iPhone 实测已恢复注册，无需为 SIP 域名单独添加规则。其他网络仍取决于服务器是否提供 IPv6 地址，以及客户端是否使用它。
+
+## 其他功能入口
+
+| 功能 | 使用方法 |
+| --- | --- |
+| DNS 模式 | 在「更多 → VPN → DNS 模式」选择跟随配置、Fake-IP 或 Redir-Host，重连后生效。 |
+| OpenVPN 家庭访问 | 在「配置」中应用含 OpenVPN 节点的配置，到「更多 → VPN → 家庭访问（OpenVPN）」选择一个节点，开启家庭访问。填写允许的来源和所需端口，点「保存并应用」。 |
+| AirPlay 设备发现 | [部署家庭中继](custom/relay/README.md)后，在家庭访问页开启「家庭设备发现」，导入配对文件并保存。只做发现时 TCP 和 UDP 端口均留空。点「刷新」后用系统 AirPlay 选择器验证。 |
+| SideStore 本地回环 | 在当前配置的「VPN 与路由 → VPN 地址 → 回环地址」核对 `tun.loopback-address`，使其匹配使用回环的应用。 |
+
+**安装或覆盖更新**请先阅读[定制版构建说明](custom/SDK.md)。仓库提供源码和构建脚本。用 SideStore 重签时选择「保留扩展（各自注册应用 ID）」，并确保描述文件具有所需权限。下方的 App Store 链接指向上游官方版。
 
 ---
 

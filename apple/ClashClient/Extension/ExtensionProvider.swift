@@ -1186,6 +1186,11 @@ final class ExtensionProvider: NSObject {
         let ipStack = try PacketTunnelIPStackSettings.decode(providerConfiguration:
             (tunnelProvider.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
         )
+#if os(iOS)
+        if ipStack.tunIPv6Mode == .disabled && tunnelProvider.protocolConfiguration.includeAllNetworks {
+            throw ExtensionError.serviceUnavailable("IPv6 系统直连与「包括所有网络」冲突。请关闭「包括所有网络」，或切换 IPv6 模式后重连。")
+        }
+#endif
         let settingsGeneration = settingsWriter.advanceGeneration()
         settingsWriter.commitIfCurrent(settingsGeneration) {
             withStateLock {
@@ -1605,6 +1610,9 @@ final class ExtensionProvider: NSObject {
     ) throws -> (StoredConfiguration?, String) {
         let now = Date()
         let pathSignature = currentPathSignature()
+#if os(iOS)
+        let nativeIPv6 = withStateLock { ipStackSettings.tunIPv6Mode == .disabled }
+#endif
         var state = ClashStartRecoveryState.read(in: container)
          
         let requested = withStateLock { startRequested }
@@ -1667,7 +1675,8 @@ final class ExtensionProvider: NSObject {
 #if os(iOS)
                 startupHomeAccess = HomeAccessPolicy.json(in: container, for: candidate?.profileID)
                 Self.installHomeAccess(startupHomeAccess)
-                ClashSetLocalDNSMode(LocalDNSMode.selected(in: UserDefaults(suiteName: appGroupID)).rawValue)
+                let dns = LocalDNSMode.selected(in: UserDefaults(suiteName: appGroupID))
+                ClashSetLocalDNSMode(LocalIPv6Mode.dnsMode(dns, direct: nativeIPv6).rawValue)
 #endif
             },
             start: { yaml in
@@ -2751,7 +2760,9 @@ final class ExtensionProvider: NSObject {
 #if os(iOS)
             networkModeTunnel.reloadStarting()
             homeBonjour.stop()
-            ClashSetLocalDNSMode(LocalDNSMode.selected(in: defaults).rawValue)
+            // A reload does not replace the TUN. Keep its DNS behavior until reconnect.
+            let direct = self.withStateLock { self.ipStackSettings.tunIPv6Mode == .disabled }
+            ClashSetLocalDNSMode(LocalIPv6Mode.dnsMode(LocalDNSMode.selected(in: defaults), direct: direct).rawValue)
             if self.withStateLock({ self.runningConfiguration?.profileID }) != stored.profileID {
                 Self.applyHomeAccess(nil)
             }
@@ -3257,7 +3268,8 @@ extension ExtensionProvider: ClashPlatformInterfaceProtocol {
          
          
          
-        if !v6Addr.isEmpty, !besideLoopback {
+        // A user-requested IPv6 tunnel must also work beside the IPv4 SideStore loopback.
+        if !v6Addr.isEmpty, !besideLoopback || ipStack.tunIPv6Mode == .enabled {
             guard let includedIt = options.getInet6RouteAddress(),
                   let excludedIt = options.getInet6RouteExcludeAddress() else {
                 throw ExtensionError.serviceUnavailable("OpenTun: nil Inet6 route iterator")

@@ -59,7 +59,7 @@ enum AppCoreSetup {
          
          
          
-        IPStackSettings()
+        IPStackSettings.deviceDefault
 #endif
     }
 
